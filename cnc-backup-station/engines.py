@@ -824,16 +824,14 @@ def share_bar_label(entry):
     return name or share
 
 
-def format_shares_bar(saved_mounts, mount_status=None, ismount=None, include_path=None):
+def format_shares_bar(saved_mounts, mount_status=None, ismount=None, include_path=False):
     """Segments for the main-screen shares status bar: [(text, mounted), ...].
 
-    Empty saved_mounts returns []. One share includes the mount path by default,
-    e.g. '\u25cf 192.168.1.9/HTDocs (/mnt/cnc-net/192-168-1-9-htdocs)'. Multiple
-    shares stay compact: '\u25cf 192.168.1.9/HTDocs  \u25cb 192.168.1.10/Share'.
+    Empty saved_mounts returns []. Labels stay compact by default so a Dest
+    label can sit on the right of the 480px bar, e.g.
+    '\u25cf 192.168.1.9/HTDocs'. Pass include_path=True to append the mount path.
     """
     mounts = [e for e in (saved_mounts or []) if isinstance(e, dict)]
-    if include_path is None:
-        include_path = len(mounts) == 1
     out = []
     for entry in mounts:
         mid = mount_entry_id(entry)
@@ -854,6 +852,68 @@ def format_shares_bar(saved_mounts, mount_status=None, ismount=None, include_pat
             text = "%s (%s)" % (text, os.path.normpath(mp))
         out.append((text, mounted))
     return out
+
+
+def share_leaf_name(entry):
+    """Short share name for Dest labels, e.g. 'HTDocs' from '//host/HTDocs'."""
+    share = (entry or {}).get("share") or ""
+    name = (entry or {}).get("name") or ""
+    if share.startswith("//"):
+        parts = [p for p in share.strip("/").replace("\\", "/").split("/") if p]
+        if len(parts) >= 2:
+            return parts[-1]
+        if parts:
+            return parts[-1]
+    if ":" in share and not share.startswith("//"):
+        leaf = share.split(":", 1)[1].rstrip("/").replace("\\", "/").split("/")[-1]
+        if leaf:
+            return leaf
+    if name:
+        return name.replace("\\", "/").rstrip("/").split("/")[-1] or name
+    return share
+
+
+def format_dest_label(machine, settings, saved_mounts=None):
+    """Always-visible Dest: … string for the main-screen shares bar.
+
+    Under a saved network share: 'Dest: HTDocs/art' (share leaf + relative path)
+    or 'Dest: HTDocs' at the share root. Under server_mount: 'Dest: Mazak-01'
+    or 'Dest: /' if the subfolder is '.'. Missing machine or empty
+    server_subfolder: 'Dest: (not set)'.
+    """
+    if not machine:
+        return "Dest: (not set)"
+    sub = machine.get("server_subfolder")
+    if sub is None or str(sub).strip() == "":
+        return "Dest: (not set)"
+    settings = settings or {}
+    server = settings.get("server_mount") or ""
+    dest = os.path.normpath(os.path.join(server, sub) if server else os.path.normpath(sub))
+    for entry in saved_mounts or []:
+        if not isinstance(entry, dict):
+            continue
+        mp = entry.get("mount_point")
+        if not mp:
+            continue
+        mp = os.path.normpath(mp)
+        if _is_under(dest, mp):
+            rel = os.path.relpath(dest, mp)
+            label = share_leaf_name(entry)
+            if rel in (os.curdir, ""):
+                return "Dest: %s" % (label or os.path.basename(mp) or dest)
+            return "Dest: %s/%s" % (label or os.path.basename(mp), rel.replace(os.sep, "/"))
+    if server:
+        server_n = os.path.normpath(server)
+        if _is_under(dest, server_n):
+            rel = os.path.relpath(dest, server_n)
+            if rel in (os.curdir, ""):
+                return "Dest: /"
+            return "Dest: %s" % rel.replace(os.sep, "/")
+    if not os.path.isabs(str(sub)):
+        if str(sub).strip() in (".", os.curdir):
+            return "Dest: /"
+        return "Dest: %s" % str(sub).replace("\\", "/").strip("/")
+    return "Dest: %s" % dest
 
 
 def format_dest_brief(machine, settings, extra_mounts=None):
