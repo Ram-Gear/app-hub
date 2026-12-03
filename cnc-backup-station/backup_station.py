@@ -65,6 +65,40 @@ WVKBD_ARGS_FULL = [
     "--text-sp", MINT.lstrip("#"),
 ]
 WVKBD_ARGS_MINIMAL = ["-L", str(WVKBD_LANDSCAPE_H)]
+# --wayland-layer / --non-exclusive exist only in newer wvkbd (0.21 / 0.18+).
+# Debian Bookworm/Trixie (0.12/0.15) reject them and exit.  Probe -h first.
+
+
+def wvkbd_optional_flags(help_text=None, run=None):
+    """Return optional argv this wvkbd build accepts. Never raises.
+
+    Debian's wvkbd 0.12/0.15 defaults to the layer-shell 'top' layer and has
+    neither --wayland-layer nor --non-exclusive.  Upstream 0.18+ defaults to
+    'overlay' and accepts --non-exclusive; 0.21+ also accepts
+    --wayland-layer overlay.  Passing an unknown flag kills the process.
+    """
+    text = help_text
+    if text is None:
+        try:
+            run = run or subprocess.run
+            proc = run(
+                [WVKBD_BIN, "-h"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=2,
+                check=False,
+            )
+            raw = getattr(proc, "stdout", None) or b""
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        except Exception:  # noqa: BLE001
+            return []
+    text = text or ""
+    extra = []
+    if "wayland-layer" in text:
+        extra.extend(["--wayland-layer", "overlay"])
+    if "non-exclusive" in text:
+        extra.append("--non-exclusive")
+    return extra
 
 
 def is_osk_widget(widget):
@@ -140,13 +174,15 @@ class WvkbdController:
     """
 
     def __init__(self, popen=None, which=None, clock=None, find_external=None,
-                 kill=None, timer=None):
+                 kill=None, timer=None, help_probe=None):
         self._popen = popen
         self._which = which or shutil.which
         self._clock = clock or time.monotonic
         self._find_external = find_external or _find_external_wvkbd
         self._kill = kill or os.kill
         self._timer = timer or self._default_timer
+        self._help_probe = help_probe
+        self._optional = None
         self.proc = None
         self.spawned_at = None
         self.visible = False          # what we believe wvkbd is showing
@@ -169,8 +205,21 @@ class WvkbdController:
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def _optional_flags(self):
+        if self._optional is None:
+            try:
+                if self._help_probe is not None:
+                    self._optional = wvkbd_optional_flags(help_text=self._help_probe() or "")
+                else:
+                    self._optional = wvkbd_optional_flags()
+            except Exception:  # noqa: BLE001
+                self._optional = []
+        return self._optional
+
     def _spawn(self):
-        args = WVKBD_ARGS_FULL if self.args_level == 0 else WVKBD_ARGS_MINIMAL
+        args = list(WVKBD_ARGS_FULL if self.args_level == 0 else WVKBD_ARGS_MINIMAL)
+        if self.args_level == 0:
+            args.extend(self._optional_flags())
         launcher = self._popen if self._popen is not None else subprocess.Popen
         # Launched visible (no --hidden): the first show needs no signal.
         self.proc = launcher(
@@ -396,6 +445,68 @@ class OSKFocusManager:
             self._set_visible(False)
 
 
+# labwc (wlroots) stacks surfaces in this order (labwc#2926, Consolatis):
+#   background < bottom < normal windows < always-on-top
+#   < top < fullscreen windows < overlay < lockscreen
+# Squeekboard is hardcoded to the 'top' layer. Debian wvkbd 0.12/0.15 also
+# defaults to 'top' (and has no --wayland-layer flag). A Tkinter window that
+# requests compositor fullscreen becomes a fullscreen XWayland surface, so
+# the keyboard is drawn under the app -- the empty-looking frame Gary saw,
+# with app buttons covering the keys. A borderless 480x320+0+0 window fills
+# the SPI panel the same way but stays in the normal window stack, so both
+# a 'top' and an 'overlay' keyboard render above it.
+def apply_kiosk_window(root, windowed=False):
+    """Fill the 480x320 panel without becoming a labwc fullscreen surface."""
+    try:
+        if windowed:
+            root.geometry("%dx%d" % (W, H))
+            try:
+                root.attributes("-fullscreen", False)
+            except Exception:  # noqa: BLE001
+                pass
+            return "windowed"
+        root.geometry("%dx%d+0+0" % (W, H))
+        try:
+            root.attributes("-fullscreen", False)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # Hide the title bar without asking the compositor for fullscreen.
+            root.overrideredirect(True)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # Never raise -topmost: always-on-top is unnecessary here and
+            # sits just below the 'top' layer on labwc.
+            root.attributes("-topmost", False)
+        except Exception:  # noqa: BLE001
+            pass
+        return "kiosk"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def hold_kiosk_geometry(root, event=None, windowed=False, closing=False):
+    """Re-assert 480x320+0+0 if labwc shrinks us for a keyboard exclusive zone."""
+    if windowed or closing:
+        return False
+    try:
+        if event is not None and getattr(event, "widget", root) is not root:
+            return False
+        w = int(root.winfo_width())
+        h = int(root.winfo_height())
+        x = int(root.winfo_x())
+        y = int(root.winfo_y())
+        if w <= 1 and h <= 1:          # pre-map configure
+            return False
+        if w == W and h == H and x == 0 and y == 0:
+            return False
+        root.geometry("%dx%d+0+0" % (W, H))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
     """Draw a filled rounded rectangle as a polygon of quarter-circle corners."""
     if x2 < x1:
@@ -491,11 +602,10 @@ class BackupApp:
 
         root.title("RAM-GEAR BACKUP")
         root.configure(bg=MINT)
-        if windowed:
-            root.geometry("%dx%d" % (W, H))
-        else:
-            root.geometry("%dx%d+0+0" % (W, H))
-            root.attributes("-fullscreen", True)
+        self.windowed = windowed
+        apply_kiosk_window(root, windowed=windowed)
+        if not windowed:
+            root.bind("<Configure>", self._on_root_configure, add="+")
         root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self._build_header()
         self._build_bottom()      # packed before tiles so they never get squeezed out
@@ -517,6 +627,12 @@ class BackupApp:
                 osk.hide()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _on_root_configure(self, event=None):
+        hold_kiosk_geometry(
+            self.root, event=event,
+            windowed=getattr(self, "windowed", False),
+            closing=getattr(self, "_closing", False))
 
     # ---- layout -----------------------------------------------------------
     def _build_header(self):
