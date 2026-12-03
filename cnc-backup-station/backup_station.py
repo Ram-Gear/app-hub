@@ -85,6 +85,11 @@ class BackupApp:
         self.picker_machine = None
         self.picker_cwd = "/"
         self.picker_queue = []
+        self.picker_mode = "source"   # "source" | "dest"
+        self.picker_dest = ""         # staged server_subfolder
+        self.picker_server_ok = True
+        self.mount_status = {}        # machine id (or "server") -> bool
+        self.mounting = False
 
         root.title("RAM-GEAR BACKUP")
         root.configure(bg=MINT)
@@ -128,19 +133,27 @@ class BackupApp:
         b = tk.Frame(self.root, bg=MINT, height=62)
         b.pack(side="bottom", fill="x", padx=6, pady=(2, 6))
         b.grid_propagate(False)
-        b.columnconfigure(1, weight=1)
+        b.columnconfigure(0, weight=0)
+        b.columnconfigure(1, weight=0)
+        b.columnconfigure(2, weight=1)
+        b.columnconfigure(3, weight=0)
         b.rowconfigure(0, weight=1)
         self.cancel_btn = tk.Button(b, text="Cancel", command=self.on_cancel, bg=SLATE, fg="white",
                                     activebackground=SLATE_DARK, activeforeground="white", bd=0,
-                                    font=(FONT, 12, "bold"), width=7)
-        self.cancel_btn.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+                                    font=(FONT, 11, "bold"), width=7)
+        self.cancel_btn.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
+        self.mount_canvas = tk.Canvas(b, bg=MINT, highlightthickness=0, bd=0, width=74)
+        self.mount_canvas.grid(row=0, column=1, sticky="nsew", padx=2)
+        self.mount_canvas.bind("<Button-1>", lambda e: self.on_mount())
+        self.mount_canvas.bind("<Configure>", lambda e: self.draw_mount())
         self.exec_canvas = tk.Canvas(b, bg=MINT, highlightthickness=0, bd=0)
-        self.exec_canvas.grid(row=0, column=1, sticky="nsew", padx=2)
+        self.exec_canvas.grid(row=0, column=2, sticky="nsew", padx=2)
         self.exec_canvas.bind("<Button-1>", lambda e: self.on_execute())
         self.exec_canvas.bind("<Configure>", lambda e: self.draw_execute())
         tk.Button(b, text="Log", command=self.show_log, bg=SLATE, fg="white",
                   activebackground=SLATE_DARK, activeforeground="white", bd=0,
-                  font=(FONT, 12, "bold"), width=7).grid(row=0, column=2, sticky="nsew", padx=(4, 0))
+                  font=(FONT, 11, "bold"), width=7).grid(row=0, column=3, sticky="nsew", padx=(3, 0))
+        self.draw_mount()
 
     def _build_info(self):
         self.info_var = tk.StringVar()
@@ -163,7 +176,8 @@ class BackupApp:
         self.restyle_tiles()
 
     def _tile_text(self, m):
-        return engines.tile_text(m)
+        mounted = self.mount_status.get(m["id"]) if m.get("mount") else None
+        return engines.tile_text(m, mounted=mounted)
 
     def restyle_tiles(self):
         for m in self.machines[:6]:
@@ -193,8 +207,11 @@ class BackupApp:
         else:
             draw_rounded_rect(cv, inset, inset, w - 1 - inset, h - 1 - inset, CORNER_R,
                               fill=bg, outline=bg)
-        cv.create_text(w // 2, h // 2, text=self._tile_text(m), fill=fg,
-                       font=(FONT, 12, "bold"), justify="center", width=max(w - 16, 40))
+        label = self._tile_text(m)
+        # 3-line mount badge needs a slightly smaller face to stay inside the tile.
+        face = 10 if "\n" in label and label.count("\n") >= 2 else 12
+        cv.create_text(w // 2, h // 2, text=label, fill=fg,
+                       font=(FONT, face, "bold"), justify="center", width=max(w - 16, 40))
 
     def _build_log_view(self):
         self.log_frame = tk.Frame(self.root, bg=MINT)
@@ -218,9 +235,17 @@ class BackupApp:
     # ---- directory picker -------------------------------------------------
     def _build_picker(self):
         self.picker_frame = tk.Frame(self.root, bg=MINT)
-        top = tk.Frame(self.picker_frame, bg=SLATE_DARK, height=36)
+        top = tk.Frame(self.picker_frame, bg=SLATE_DARK, height=40)
         top.pack(side="top", fill="x")
         top.pack_propagate(False)
+        tabbar = tk.Frame(top, bg=SLATE_DARK)
+        tabbar.pack(side="right", padx=4, pady=4)
+        self.tab_source = tk.Button(tabbar, text="Source", command=lambda: self._picker_set_mode("source"),
+                                    bd=0, font=(FONT, 9, "bold"), padx=8, pady=2)
+        self.tab_source.pack(side="left", padx=2)
+        self.tab_dest = tk.Button(tabbar, text="Dest", command=lambda: self._picker_set_mode("dest"),
+                                  bd=0, font=(FONT, 9, "bold"), padx=8, pady=2)
+        self.tab_dest.pack(side="left", padx=2)
         self.picker_title = tk.Label(top, text="", bg=SLATE_DARK, fg="white",
                                      font=(FONT, 10, "bold"), anchor="w")
         self.picker_title.pack(side="top", fill="x", padx=8, pady=(2, 0))
@@ -231,18 +256,21 @@ class BackupApp:
         bar = tk.Frame(self.picker_frame, bg=MINT)
         bar.pack(side="bottom", fill="x", padx=3, pady=4)
         buttons = (
-            ("\u25b2", self._picker_scroll_up, SLATE),
-            ("\u25bc", self._picker_scroll_down, SLATE),
-            ("Open", self._picker_open, SLATE),
-            ("Add Dir", self._picker_add, SLATE),
-            ("Save", self._picker_save, TEAL),
-            ("Cancel", self._picker_cancel, SLATE),
+            ("\u25b2", self._picker_scroll_up, SLATE, None),
+            ("\u25bc", self._picker_scroll_down, SLATE, None),
+            ("Open", self._picker_open, SLATE, None),
+            ("Add Dir", self._picker_add, SLATE, "add"),
+            ("Save", self._picker_save, TEAL, None),
+            ("Cancel", self._picker_cancel, SLATE, None),
         )
-        for text, cmd, bg in buttons:
-            tk.Button(bar, text=text, command=cmd, bg=bg, fg="white", bd=0,
-                      activebackground=TEAL_SEL, activeforeground="white",
-                      font=(FONT, 10, "bold"), height=2).pack(
-                          side="left", expand=True, fill="x", padx=2)
+        self.picker_add_btn = None
+        for text, cmd, bg, tag in buttons:
+            btn = tk.Button(bar, text=text, command=cmd, bg=bg, fg="white", bd=0,
+                            activebackground=TEAL_SEL, activeforeground="white",
+                            font=(FONT, 9, "bold"), height=2)
+            btn.pack(side="left", expand=True, fill="x", padx=2)
+            if tag == "add":
+                self.picker_add_btn = btn
 
         qwrap = tk.Frame(self.picker_frame, bg=MINT, height=58)
         qwrap.pack(side="top", fill="x", padx=6, pady=(3, 0))
@@ -265,6 +293,20 @@ class BackupApp:
         self.picker_list.pack(side="top", fill="both", expand=True, padx=6, pady=4)
         self.picker_list.bind("<Double-Button-1>", lambda e: self._picker_open())
 
+        self.nf_frame = tk.Frame(self.picker_frame, bg=SLATE_DARK)
+        tk.Label(self.nf_frame, text="New folder name", bg=SLATE_DARK, fg="white",
+                 font=(FONT, 10, "bold")).pack(side="top", fill="x", padx=8, pady=(8, 2))
+        self.nf_var = tk.StringVar()
+        self.nf_entry = tk.Entry(self.nf_frame, textvariable=self.nf_var, font=(FONT, 12),
+                                 bg="white", fg=TEXT, relief="flat")
+        self.nf_entry.pack(side="top", fill="x", padx=8, pady=4, ipady=4)
+        nfbar = tk.Frame(self.nf_frame, bg=SLATE_DARK)
+        nfbar.pack(side="top", fill="x", padx=8, pady=(2, 8))
+        tk.Button(nfbar, text="Create", command=self._picker_create_folder, bg=TEAL, fg="white",
+                  bd=0, font=(FONT, 11, "bold"), height=2).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        tk.Button(nfbar, text="Back", command=self._hide_new_folder, bg=SLATE, fg="white",
+                  bd=0, font=(FONT, 11, "bold"), height=2).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
     def _pq_sync_scroll(self, _e=None):
         self.pq_canvas.configure(scrollregion=self.pq_canvas.bbox("all") or (0, 0, 0, 0))
 
@@ -272,24 +314,57 @@ class BackupApp:
         self.pq_canvas.itemconfigure(self.pq_win, width=event.width)
         self._pq_sync_scroll()
 
-    def open_picker(self, m):
+    def open_picker(self, m, mode=None):
         self.picker_machine = m
         self.picker_queue = list(m.get("source_dirs") or [])
-        self.picker_cwd = engines.picker_start_dir(m, self.settings)
+        self.picker_dest = m.get("server_subfolder") or ""
+        self._hide_new_folder()
+        self.picker_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.picker_frame.lift()
+        if mode is None:
+            mode = "source" if m.get("transport") == "usb" else "dest"
+        self._picker_set_mode(mode)
+
+    def close_picker(self):
+        self._hide_new_folder()
+        self.picker_frame.place_forget()
+        self.picker_machine = None
+
+    def _picker_set_mode(self, mode):
+        m = self.picker_machine
+        if not m:
+            return
+        if mode == "source" and m.get("transport") != "usb":
+            # Serial machines have no source folders — stay in Dest.
+            mode = "dest"
+        self.picker_mode = mode
+        src_bg, dest_bg = (TEAL, SLATE) if mode == "source" else (SLATE, TEAL)
+        self.tab_source.config(bg=src_bg, fg="white",
+                               activebackground=TEAL_SEL, activeforeground="white",
+                               state="normal" if m.get("transport") == "usb" else "disabled")
+        self.tab_dest.config(bg=dest_bg, fg="white",
+                             activebackground=TEAL_SEL, activeforeground="white")
+        if self.picker_add_btn:
+            self.picker_add_btn.config(text="Add Dir" if mode == "source" else "Set Dest",
+                                       command=self._picker_add if mode == "source" else self._picker_set_dest)
+        if mode == "source":
+            self.picker_cwd = engines.picker_start_dir(m, self.settings)
+            self.picker_server_ok = True
+        else:
+            start = engines.dest_start_dir(m, self.settings)
+            self.picker_server_ok = start is not None
+            self.picker_cwd = start or (self.settings.get("server_mount") or "/")
         self._picker_refresh_list()
         self._refresh_queued()
         self._picker_update_header()
-        self.picker_frame.place(x=0, y=0, relwidth=1, relheight=1)
-        self.picker_frame.lift()
-
-    def close_picker(self):
-        self.picker_frame.place_forget()
-        self.picker_machine = None
 
     def _picker_update_header(self, status=None):
         m = self.picker_machine
         name = m["name"] if m else ""
         self.picker_title.config(text=status or name)
+        if self.picker_mode == "dest" and not self.picker_server_ok:
+            self.picker_path.config(text="Server not mounted — tap Mount first")
+            return
         path = self.picker_cwd or "/"
         if len(path) > 54:
             path = "\u2026" + path[-53:]
@@ -297,13 +372,33 @@ class BackupApp:
 
     def _picker_refresh_list(self):
         self.picker_list.delete(0, "end")
-        for row in engines.list_picker_entries(self.picker_cwd):
-            self.picker_list.insert("end", row)
+        if self.picker_mode == "dest" and not self.picker_server_ok:
+            self.picker_list.insert("end", "Server not mounted — tap Mount first")
+            return
+        stop_at = None
+        if self.picker_mode == "dest":
+            stop_at = self.settings.get("server_mount")
+        if self.picker_cwd:
+            for row in engines.list_picker_entries(self.picker_cwd, stop_at=stop_at):
+                self.picker_list.insert("end", row)
 
     def _refresh_queued(self):
         for w in self.pq_inner.winfo_children():
             w.destroy()
-        if not self.picker_queue:
+        if self.picker_mode == "dest":
+            dest = self.picker_dest or "(not set)"
+            if len(dest) > 40:
+                dest = "\u2026" + dest[-39:]
+            row = tk.Frame(self.pq_inner, bg="white")
+            row.pack(side="top", fill="x")
+            tk.Label(row, text="Dest: %s" % dest, bg="white", fg=TEXT,
+                     font=(FONT, 9, "bold"), anchor="w").pack(
+                         side="left", fill="x", expand=True, padx=(6, 2), pady=6)
+            tk.Button(row, text="New Folder", command=self._show_new_folder, bg=TEAL, fg="white",
+                      bd=0, font=(FONT, 8, "bold"), padx=8, pady=4,
+                      activebackground=TEAL_SEL, activeforeground="white").pack(
+                          side="right", padx=4, pady=4)
+        elif not self.picker_queue:
             tk.Label(self.pq_inner, text="None yet \u2014 browse and tap Add Dir",
                      bg="white", fg=MUTED, font=(FONT, 8), anchor="w").pack(
                          side="top", fill="x", padx=6, pady=8)
@@ -335,12 +430,18 @@ class BackupApp:
         self.picker_list.yview_scroll(4, "units")
 
     def _picker_open(self):
+        if self.picker_mode == "dest" and not self.picker_server_ok:
+            return
         item = self._picker_highlighted()
-        if item is None:
+        if item is None or (item != ".." and not item.endswith("/")):
             return
         if item == "..":
             parent = os.path.dirname(self.picker_cwd.rstrip(os.sep)) or "/"
             nxt = parent
+            if self.picker_mode == "dest":
+                server = os.path.normpath(self.settings.get("server_mount") or "/")
+                if not engines._is_under(nxt, server):
+                    return
         else:
             nxt = os.path.join(self.picker_cwd, item.rstrip("/"))
         if not os.path.isdir(nxt):
@@ -370,15 +471,71 @@ class BackupApp:
             self._refresh_queued()
             self._picker_update_header()
 
+    def _picker_set_dest(self):
+        if not self.picker_server_ok:
+            self._picker_update_header("Server not mounted — tap Mount first")
+            return
+        target = engines.picker_target(self.picker_cwd, self._picker_highlighted())
+        if not os.path.isdir(target):
+            self._picker_update_header("Not a folder")
+            return
+        sub = engines.dest_subfolder_for(target, self.settings.get("server_mount"))
+        if sub is None:
+            self._picker_update_header("Must be under the server share")
+            return
+        self.picker_dest = sub
+        self._refresh_queued()
+        self._picker_update_header("Dest set  %s" % sub)
+
+    def _show_new_folder(self):
+        if not self.picker_server_ok:
+            self._picker_update_header("Server not mounted — tap Mount first")
+            return
+        m = self.picker_machine
+        default = (m or {}).get("id") or "new-folder"
+        self.nf_var.set(default)
+        self.nf_frame.place(x=20, y=70, relwidth=1, width=-40, height=130)
+        self.nf_frame.lift()
+        self.nf_entry.focus_set()
+        self.nf_entry.select_range(0, "end")
+
+    def _hide_new_folder(self):
+        try:
+            self.nf_frame.place_forget()
+        except Exception:  # noqa: BLE001  may be called before widgets exist
+            pass
+
+    def _picker_create_folder(self):
+        name = self.nf_var.get()
+        server = self.settings.get("server_mount")
+        ok, msg, path = engines.dest_create_folder(server, self.picker_cwd, name)
+        if not ok:
+            self._picker_update_header(msg)
+            return
+        self.picker_cwd = path
+        sub = engines.dest_subfolder_for(path, server)
+        if sub is not None:
+            self.picker_dest = sub
+        self._hide_new_folder()
+        self._picker_refresh_list()
+        self._refresh_queued()
+        self._picker_update_header("Created  %s" % (sub or name))
+
     def _picker_save(self):
         m = self.picker_machine
         if not m:
             return
-        if not self.picker_queue:
+        usb = m.get("transport") == "usb"
+        if usb and not self.picker_queue:
             self._picker_update_header("Add at least one folder")
             return
+        if not self.picker_dest:
+            self._picker_update_header("Set a destination folder")
+            return
+        entries = self.picker_queue if usb else None
         try:
-            engines.commit_machine_sources(self.cfg, self.config_path, m, self.picker_queue)
+            engines.commit_machine_sources(self.cfg, self.config_path, m, entries,
+                                           server_subfolder=self.picker_dest)
         except OSError as exc:
             self._picker_update_header("Save failed: %s" % exc)
             return
@@ -405,8 +562,8 @@ class BackupApp:
         self.restyle_tiles()
         self.update_info()
         self.draw_execute()
-        if m.get("transport") == "usb":
-            self.open_picker(m)
+        # USB opens in Source; serial opens in Dest so a destination can still be set.
+        self.open_picker(m)
 
     def update_info(self, override=None):
         if override is not None:
@@ -512,8 +669,15 @@ class BackupApp:
                 elif kind == "done":
                     self.finish(*payload)
                 elif kind == "status":
+                    mounts = payload.pop("mounts", None)
                     self.status = payload
                     self.update_lights()
+                    if mounts is not None and mounts != self.mount_status:
+                        self.mount_status = mounts
+                        self.restyle_tiles()
+                        self.draw_mount()
+                elif kind == "mounted":
+                    self._finish_mount(payload)
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
@@ -555,13 +719,32 @@ class BackupApp:
         self.update_info()
 
     # ---- status lights ----------------------------------------------------
+    def _poll_mount_status(self):
+        mounts = {}
+        for mid, _name, mc in engines.iter_mount_targets(self.cfg):
+            mounts[mid] = engines.is_share_mounted(mc)
+        return mounts
+
+    def _all_shares_mounted(self):
+        targets = list(engines.iter_mount_targets(self.cfg))
+        if not targets:
+            return False
+        for mid, _name, mc in targets:
+            if mid in self.mount_status:
+                if not self.mount_status[mid]:
+                    return False
+            elif not engines.is_share_mounted(mc):
+                return False
+        return True
+
     def _start_status_thread(self):
         def loop():
             while not self._closing:
                 try:
                     usb = bool(engines.find_usb_volumes(self.settings["usb_media_root"]))
                     srv, _ = engines.server_status(self.settings)
-                    self.msg_q.put(("status", {"usb": usb, "server": srv}))
+                    mounts = self._poll_mount_status()
+                    self.msg_q.put(("status", {"usb": usb, "server": srv, "mounts": mounts}))
                 except Exception:  # noqa: BLE001
                     pass
                 for _ in range(30):
@@ -576,6 +759,58 @@ class BackupApp:
                             fg=ok_c if self.status["usb"] else bad_c)
         self.server_lbl.config(text="\u25cf Online" if self.status["server"] else "\u25cf Offline",
                                fg=ok_c if self.status["server"] else bad_c)
+
+    def draw_mount(self):
+        c = self.mount_canvas
+        c.delete("all")
+        w = max(c.winfo_width(), 10)
+        h = max(c.winfo_height(), 10)
+        x1, y1, x2, y2 = 1, 1, w - 2, h - 2
+        if self.mounting:
+            fill, label, face = TEAL_SEL, "Mounting\u2026", 9
+        elif self._all_shares_mounted():
+            fill, label, face = GREEN, "Mount \u25cf", 10
+        else:
+            fill, label, face = SLATE, "Mount", 11
+        draw_rounded_rect(c, x1, y1, x2, y2, CORNER_R, fill=fill, outline=fill)
+        c.create_text(w // 2, h // 2, text=label, fill="white",
+                      font=(FONT, face, "bold"), width=w - 6)
+
+    def on_mount(self):
+        if self.mounting or self.state == "running":
+            return
+        if not list(engines.iter_mount_targets(self.cfg)):
+            self.update_info("No mounts configured in machines.json")
+            self.draw_mount()
+            return
+        self.mounting = True
+        self.draw_mount()
+        self.update_info("Mounting shares\u2026")
+        threading.Thread(target=self._mount_work, daemon=True).start()
+
+    def _mount_work(self):
+        try:
+            results = engines.mount_all_shares(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            results = [{"id": "?", "name": "Mount", "mount_point": "",
+                        "mounted": False, "ok": False, "message": str(exc)}]
+        self.msg_q.put(("mounted", results))
+
+    def _finish_mount(self, results):
+        self.mounting = False
+        self.mount_status = {r["id"]: bool(r.get("ok")) for r in results}
+        try:
+            srv, _ = engines.server_status(self.settings)
+            self.status["server"] = srv
+        except Exception:  # noqa: BLE001
+            pass
+        self.update_info(engines.mount_summary(results))
+        self.update_lights()
+        self.restyle_tiles()
+        self.draw_mount()
+        # If the dest picker is open, retry starting at server_mount now that it may be up.
+        if self.picker_machine is not None and self.picker_mode == "dest":
+            self._picker_set_mode("dest")
 
     # ---- shutdown ---------------------------------------------------------
     def quit_app(self, *_a):

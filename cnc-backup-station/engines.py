@@ -35,6 +35,23 @@ DEFAULT_SETTINGS = {
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
+def validate_mount_block(mc, tag):
+    """Gentle checks for an optional mount / server_mount_config object."""
+    if mc is None:
+        return []
+    if not isinstance(mc, dict):
+        return ["%s 'mount' must be an object" % tag]
+    errors = []
+    if not mc.get("share"):
+        errors.append("%s mount missing 'share'" % tag)
+    if not mc.get("mount_point"):
+        errors.append("%s mount missing 'mount_point'" % tag)
+    t = mc.get("type")
+    if t is not None and str(t).lower() not in ("smb", "cifs", "nfs"):
+        errors.append("%s mount type must be 'smb', 'cifs', or 'nfs'" % tag)
+    return errors
+
+
 def validate_config(cfg):
     """Return a list of human-readable problems (empty list = OK)."""
     errors = []
@@ -67,6 +84,11 @@ def validate_config(cfg):
                     errors.append("%s '%s' must be a list" % (tag, key))
         if t == "serial" and not m.get("serial_port"):
             errors.append("%s missing 'serial_port'" % tag)
+        if "mount" in m:
+            errors.extend(validate_mount_block(m.get("mount"), tag))
+    settings = cfg.get("settings")
+    if isinstance(settings, dict) and "server_mount_config" in settings:
+        errors.extend(validate_mount_block(settings.get("server_mount_config"), "settings"))
     return errors
 
 
@@ -117,19 +139,32 @@ def save_config(path, cfg):
 # --------------------------------------------------------------------------
 # Directory-picker helpers (pure, no tkinter)
 # --------------------------------------------------------------------------
-def tile_text(machine):
-    """Label for a machine tile (name + transport, or 'not set up')."""
+def tile_text(machine, mounted=None, ismount=os.path.ismount):
+    """Label for a machine tile (name + transport, or 'not set up').
+
+    If the machine has a 'mount' entry, a live mount badge is appended:
+    '\u25cf Mounted' or '\u25cb Unmounted'. Pass mounted=True/False to
+    avoid a filesystem call (the UI caches this from the status poll).
+    """
     if machine.get("configured"):
         kind = "USB" if machine.get("transport") == "usb" else "RS-232"
-        return "%s\n%s" % (machine["name"], kind)
-    return "%s\nnot set up" % machine["name"]
+        line = "%s\n%s" % (machine["name"], kind)
+    else:
+        line = "%s\nnot set up" % machine["name"]
+    if machine.get("mount"):
+        if mounted is None:
+            mounted = is_share_mounted(machine["mount"], ismount=ismount)
+        line += "\n%s" % ("\u25cf Mounted" if mounted else "\u25cb Unmounted")
+    return line
 
 
-def picker_start_dir(machine, settings, volumes=None):
+def picker_start_dir(machine, settings, volumes=None, ismount=os.path.ismount):
     """Starting folder for the in-app directory picker.
 
-    Prefer an existing absolute first source_dirs entry; else a USB volume
-    (and <volume>/<first_source_dir> when that exists); else '/'.
+    Prefer an existing absolute first source_dirs entry; else a matching
+    folder on a USB volume; else a mounted network share's mount_point
+    (when the machine has a 'mount' entry and that share is mounted);
+    else the first USB volume; else '/'.
     """
     if volumes is None:
         volumes = find_usb_volumes(settings.get("usb_media_root", "/media"))
@@ -137,12 +172,21 @@ def picker_start_dir(machine, settings, volumes=None):
     first = dirs[0] if dirs else None
     if first and os.path.isabs(first) and os.path.isdir(first):
         return os.path.normpath(first)
-    if volumes:
-        if first and not os.path.isabs(first):
-            for vol in volumes:
-                candidate = os.path.normpath(os.path.join(vol, first))
+    if volumes and first and not os.path.isabs(first):
+        for vol in volumes:
+            candidate = os.path.normpath(os.path.join(vol, first))
+            if os.path.isdir(candidate):
+                return candidate
+    mount_cfg = machine.get("mount")
+    if mount_cfg and is_share_mounted(mount_cfg, ismount=ismount):
+        mp = mount_cfg.get("mount_point")
+        if mp:
+            if first and not os.path.isabs(first):
+                candidate = os.path.normpath(os.path.join(mp, first))
                 if os.path.isdir(candidate):
                     return candidate
+            return os.path.normpath(mp)
+    if volumes:
         return os.path.normpath(volumes[0])
     return "/"
 
@@ -174,8 +218,8 @@ def picker_target(cwd, highlighted):
     return cwd
 
 
-def list_picker_entries(cwd):
-    """Listbox rows: '..' (if not at /) plus sorted non-hidden subdirectories with a trailing /."""
+def list_picker_entries(cwd, stop_at=None):
+    """Listbox rows: '..' (if not at / or stop_at) plus sorted non-hidden subdirectories with a trailing /."""
     cwd = os.path.normpath(cwd or "/")
     names = []
     try:
@@ -186,7 +230,9 @@ def list_picker_entries(cwd):
                 names.append(name + "/")
     except OSError:
         pass
-    if cwd != os.sep and cwd != "/":
+    at_root = cwd in (os.sep, "/")
+    at_stop = bool(stop_at) and cwd == os.path.normpath(stop_at)
+    if not at_root and not at_stop:
         return [".."] + names
     return names
 
@@ -207,11 +253,212 @@ def apply_source_dirs(machine, entries):
     return machine
 
 
-def commit_machine_sources(cfg, config_path, machine, entries):
-    """Apply source dirs on the machine dict (already in cfg) and save machines.json."""
-    apply_source_dirs(machine, entries)
+def commit_machine_sources(cfg, config_path, machine, entries=None, server_subfolder=None):
+    """Apply source dirs and/or destination subfolder, then save machines.json."""
+    if entries is not None:
+        apply_source_dirs(machine, entries)
+    if server_subfolder is not None:
+        machine["server_subfolder"] = server_subfolder
+    if machine.get("transport") == "serial":
+        machine["configured"] = True
     save_config(config_path, cfg)
     return machine
+
+
+def _is_under(path, root):
+    """True if path is root or a descendant of root."""
+    path = os.path.normpath(os.path.abspath(path))
+    root = os.path.normpath(os.path.abspath(root))
+    try:
+        common = os.path.commonpath([path, root])
+    except ValueError:
+        return False
+    return common == root
+
+
+def dest_start_dir(machine, settings, isdir=os.path.isdir):
+    """Starting folder for Dest mode, or None if server_mount is not accessible."""
+    server = settings.get("server_mount") or ""
+    if not server or not isdir(server):
+        return None
+    server = os.path.normpath(server)
+    sub = machine.get("server_subfolder") or ""
+    if sub:
+        candidate = os.path.normpath(os.path.join(server, sub))
+        if _is_under(candidate, server) and isdir(candidate):
+            return candidate
+    return server
+
+
+def dest_subfolder_for(chosen, server_mount):
+    """Relative server_subfolder for a path under server_mount, or None if outside.
+
+    The server mount root itself is stored as '.'.
+    """
+    if not chosen or not server_mount:
+        return None
+    chosen = os.path.normpath(os.path.abspath(chosen))
+    server = os.path.normpath(os.path.abspath(server_mount))
+    if not _is_under(chosen, server):
+        return None
+    rel = os.path.relpath(chosen, server)
+    return "." if rel in (os.curdir, "") else rel
+
+
+def dest_create_folder(server_mount, parent, name, makedirs=os.makedirs):
+    """Create a new subfolder under server_mount. Returns (ok, message, path_or_None)."""
+    name = (name or "").strip().strip("/").replace("\\", "/")
+    if not name or name in (".", "..") or "/" in name or os.sep in name:
+        return False, "Invalid folder name", None
+    if not server_mount:
+        return False, "Server not mounted", None
+    parent = os.path.normpath(os.path.abspath(parent or server_mount))
+    server = os.path.normpath(os.path.abspath(server_mount))
+    if not _is_under(parent, server):
+        return False, "Not under server mount", None
+    path = os.path.join(parent, name)
+    if not _is_under(path, server):
+        return False, "Not under server mount", None
+    try:
+        makedirs(path, exist_ok=True)
+    except OSError as exc:
+        return False, str(exc), None
+    return True, "Created", path
+
+
+# --------------------------------------------------------------------------
+# Network share mounts (SMB/CIFS and NFS)
+# --------------------------------------------------------------------------
+def infer_mount_type(mount_cfg):
+    """'cifs' or 'nfs'. Infers from share when type is omitted."""
+    t = str((mount_cfg or {}).get("type") or "").lower()
+    if t in ("smb", "cifs"):
+        return "cifs"
+    if t == "nfs":
+        return "nfs"
+    share = (mount_cfg or {}).get("share") or ""
+    if share.startswith("//") or share.startswith("\\"):
+        return "cifs"
+    colon = share.find(":")
+    slash = share.find("/")
+    if colon != -1 and (slash == -1 or colon < slash):
+        return "nfs"
+    return "cifs"
+
+
+def is_share_mounted(mount_cfg, ismount=os.path.ismount):
+    mp = (mount_cfg or {}).get("mount_point")
+    if not mp:
+        return False
+    try:
+        return bool(ismount(mp))
+    except OSError:
+        return False
+
+
+def mount_option_string(mount_cfg):
+    """Comma-separated -o options for mount(8)."""
+    parts = []
+    typ = infer_mount_type(mount_cfg)
+    if typ == "cifs":
+        if mount_cfg.get("credentials"):
+            parts.append("credentials=%s" % mount_cfg["credentials"])
+        elif mount_cfg.get("guest"):
+            parts.append("guest")
+        elif mount_cfg.get("username"):
+            parts.append("username=%s" % mount_cfg["username"])
+            if mount_cfg.get("password") is not None:
+                parts.append("password=%s" % mount_cfg["password"])
+    extra = (mount_cfg.get("options") or "").strip().strip(",")
+    if extra:
+        parts.append(extra)
+    return ",".join(p for p in parts if p)
+
+
+def mount_command(mount_cfg):
+    """argv for `sudo mount ...`. Raises ValueError if share/mount_point missing."""
+    share = (mount_cfg or {}).get("share")
+    mp = (mount_cfg or {}).get("mount_point")
+    if not share or not mp:
+        raise ValueError("mount requires 'share' and 'mount_point'")
+    typ = infer_mount_type(mount_cfg)
+    cmd = ["sudo", "mount", "-t", typ, share, mp]
+    opt = mount_option_string(mount_cfg)
+    if opt:
+        cmd.extend(["-o", opt])
+    return cmd
+
+
+def mount_share(mount_cfg, runner=subprocess.run, ismount=os.path.ismount, makedirs=os.makedirs):
+    """Mount one SMB/NFS share. Returns (ok, message)."""
+    if not (mount_cfg or {}).get("share") or not (mount_cfg or {}).get("mount_point"):
+        return False, "Missing share or mount_point"
+    if is_share_mounted(mount_cfg, ismount=ismount):
+        return True, "Already mounted"
+    mp = mount_cfg["mount_point"]
+    try:
+        makedirs(mp, exist_ok=True)
+    except OSError:
+        try:
+            r = runner(["sudo", "mkdir", "-p", mp], capture_output=True, text=True, timeout=15)
+            if getattr(r, "returncode", 1) != 0:
+                err = (getattr(r, "stderr", "") or getattr(r, "stdout", "") or "Cannot create mount point").strip()
+                return False, err
+        except Exception as exc:  # noqa: BLE001
+            return False, "Cannot create mount point: %s" % exc
+    try:
+        cmd = mount_command(mount_cfg)
+    except ValueError as exc:
+        return False, str(exc)
+    try:
+        r = runner(cmd, capture_output=True, text=True, timeout=30)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if getattr(r, "returncode", 1) == 0:
+        return True, "Mounted"
+    err = (getattr(r, "stderr", "") or getattr(r, "stdout", "") or "mount failed").strip()
+    return False, err
+
+
+def iter_mount_targets(cfg):
+    """Yield (id, name, mount_cfg) for the server share and each machine.mount."""
+    settings = (cfg or {}).get("settings") or {}
+    smc = settings.get("server_mount_config")
+    if smc:
+        yield ("server", "Server", smc)
+    for m in (cfg or {}).get("machines") or []:
+        if m.get("mount"):
+            yield (m.get("id"), m.get("name") or m.get("id"), m["mount"])
+
+
+def mount_all_shares(cfg, runner=subprocess.run, ismount=os.path.ismount, makedirs=os.makedirs):
+    """Mount every configured share. Returns a list of per-target result dicts."""
+    results = []
+    for mid, name, mc in iter_mount_targets(cfg):
+        ok, msg = mount_share(mc, runner=runner, ismount=ismount, makedirs=makedirs)
+        results.append({
+            "id": mid,
+            "name": name,
+            "mount_point": mc.get("mount_point"),
+            "mounted": bool(ok),
+            "ok": ok,
+            "message": msg,
+        })
+    return results
+
+
+def mount_summary(results):
+    """One- or two-line status string for the info bar."""
+    if not results:
+        return "No mounts configured in machines.json"
+    ok_names = [r["name"] for r in results if r.get("ok")]
+    bad = ["%s: %s" % (r["name"], r.get("message") or "failed") for r in results if not r.get("ok")]
+    parts = []
+    if ok_names:
+        parts.append("Mounted: " + ", ".join(ok_names))
+    if bad:
+        parts.append("Failed: " + "; ".join(bad))
+    return " | ".join(parts)
 
 
 # --------------------------------------------------------------------------
