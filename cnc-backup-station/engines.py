@@ -815,6 +815,75 @@ def dest_allowed_roots(settings, cfg, extra_mounts=None, ismount=os.path.ismount
     return roots
 
 
+def share_bar_label(entry):
+    """Compact host/share (or NFS host:path) for the main-screen shares bar."""
+    share = (entry or {}).get("share") or ""
+    name = (entry or {}).get("name") or ""
+    if share.startswith("//"):
+        return share[2:].strip("/") or name or share
+    return name or share
+
+
+def format_shares_bar(saved_mounts, mount_status=None, ismount=None, include_path=None):
+    """Segments for the main-screen shares status bar: [(text, mounted), ...].
+
+    Empty saved_mounts returns []. One share includes the mount path by default,
+    e.g. '\u25cf 192.168.1.9/HTDocs (/mnt/cnc-net/192-168-1-9-htdocs)'. Multiple
+    shares stay compact: '\u25cf 192.168.1.9/HTDocs  \u25cb 192.168.1.10/Share'.
+    """
+    mounts = [e for e in (saved_mounts or []) if isinstance(e, dict)]
+    if include_path is None:
+        include_path = len(mounts) == 1
+    out = []
+    for entry in mounts:
+        mid = mount_entry_id(entry)
+        if mount_status is not None and mid in mount_status:
+            mounted = bool(mount_status[mid])
+        else:
+            kw = {}
+            if ismount is not None:
+                kw["ismount"] = ismount
+            mounted = is_share_mounted(entry, **kw)
+        label = share_bar_label(entry)
+        if not label:
+            continue
+        dot = "\u25cf" if mounted else "\u25cb"
+        text = "%s %s" % (dot, label)
+        mp = entry.get("mount_point")
+        if include_path and mp:
+            text = "%s (%s)" % (text, os.path.normpath(mp))
+        out.append((text, mounted))
+    return out
+
+
+def format_dest_brief(machine, settings, extra_mounts=None):
+    """Short dest string for the info bar, or '' if no server_subfolder is set.
+
+    Paths under a saved network share are shown as host/share/relative,
+    e.g. '192.168.1.9/HTDocs/Backups'.
+    """
+    sub = (machine or {}).get("server_subfolder") or ""
+    if not sub:
+        return ""
+    dest = os.path.normpath(dest_path(machine, settings))
+    for entry in extra_mounts or []:
+        if not isinstance(entry, dict):
+            continue
+        mp = entry.get("mount_point")
+        if not mp:
+            continue
+        mp = os.path.normpath(mp)
+        if _is_under(dest, mp):
+            rel = os.path.relpath(dest, mp)
+            label = share_bar_label(entry)
+            if not label:
+                return dest
+            if rel in (os.curdir, ""):
+                return label
+            return "%s/%s" % (label, rel.replace(os.sep, "/"))
+    return dest
+
+
 # --------------------------------------------------------------------------
 # LAN discovery (nmap / smbclient / showmount) - all runners injectable
 # --------------------------------------------------------------------------
@@ -1051,19 +1120,39 @@ def find_usb_volumes(media_root):
     return vols
 
 
-def server_status(settings):
-    """(online, reason). Cheap check (no file writes) for the status light."""
+def server_status(settings, extra_roots=None, ismount=None):
+    """(online, reason). Cheap check (no file writes) for the status light.
+
+    Existing calls with only settings are unchanged: the default server_mount
+    is checked first. If that is offline and extra_roots is provided, a
+    mounted, writable network share in extra_roots still counts as online.
+    """
     mount = settings["server_mount"]
     try:
         if not os.path.isdir(mount):
-            return False, "Server path %s does not exist" % mount
-        if settings.get("require_server_mount", True) and not os.path.ismount(mount):
-            return False, "Server share is not mounted at %s" % mount
-        if not os.access(mount, os.W_OK):
-            return False, "Server path %s is not writable" % mount
+            reason = "Server path %s does not exist" % mount
+        elif settings.get("require_server_mount", True) and not os.path.ismount(mount):
+            reason = "Server share is not mounted at %s" % mount
+        elif not os.access(mount, os.W_OK):
+            reason = "Server path %s is not writable" % mount
+        else:
+            return True, "Server online"
     except OSError as exc:
-        return False, "Server check failed: %s" % exc
-    return True, "Server online"
+        reason = "Server check failed: %s" % exc
+
+    for root in extra_roots or []:
+        try:
+            if not root or not os.path.isdir(root):
+                continue
+            if ismount is not None:
+                mounted = ismount(root)
+            else:
+                mounted = is_share_mounted({"mount_point": root})
+            if mounted and os.access(root, os.W_OK):
+                return True, "Share online: %s" % root
+        except OSError:
+            continue
+    return False, reason
 
 
 def server_writable(settings):
@@ -1094,7 +1183,6 @@ def dest_writable(machine, settings, ismount=None):
     Elsewhere (an absolute path on a mounted share): it must sit on a mounted
     filesystem and its nearest existing folder must be writable.
     Returns (ok, reason)."""
-    ismount = ismount or os.path.ismount
     dest = os.path.normpath(dest_path(machine, settings))
     if _is_under(dest, settings["server_mount"]):
         return server_writable(settings)
@@ -1109,10 +1197,18 @@ def dest_writable(machine, settings, ismount=None):
     walk = probe
     while True:
         try:
-            if ismount(walk):
-                break
+            if ismount is not None:
+                on_mount = ismount(walk)
+            else:
+                # Pass os.path.ismount at call time so tests can patch it.
+                # is_share_mounted also consults /proc, so CIFS/SMB shares
+                # still count when ismount() itself is false.
+                on_mount = is_share_mounted({"mount_point": walk},
+                                            ismount=os.path.ismount)
         except OSError:
-            pass
+            on_mount = False
+        if on_mount:
+            break
         nxt = os.path.dirname(walk)
         if nxt == walk:
             return False, "Destination %s is not on a mounted share" % dest

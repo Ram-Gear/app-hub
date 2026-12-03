@@ -654,6 +654,7 @@ class BackupApp:
         apply_kiosk_window(root, windowed=windowed)
         root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self._build_header()
+        self._build_shares_bar()  # 20px strip under the header; tiles still get leftover space
         self._build_bottom()      # packed before tiles so they never get squeezed out
         self._build_info()
         self._build_tiles()
@@ -695,6 +696,53 @@ class BackupApp:
                                 font=(FONT, 10, "bold"))
         self.usb_lbl.pack(side="right", padx=6)
         tk.Label(h, text="USB", bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 8)).pack(side="right")
+
+    def _build_shares_bar(self):
+        """Slim always-visible strip listing saved network shares and mount state."""
+        self.shares_bar = tk.Frame(self.root, bg=SLATE, height=20)
+        self.shares_bar.pack(side="top", fill="x")
+        self.shares_bar.pack_propagate(False)
+        self._shares_bar_segs = None
+        self._refresh_shares_bar()
+
+    def _refresh_shares_bar(self):
+        bar = getattr(self, "shares_bar", None)
+        if bar is None:
+            return
+        segs = engines.format_shares_bar(self.saved_mounts, self.mount_status,
+                                         ismount=self._share_ismount())
+        if segs == getattr(self, "_shares_bar_segs", None):
+            return
+        self._shares_bar_segs = list(segs)
+        for w in bar.winfo_children():
+            w.destroy()
+        if not segs:
+            tk.Label(bar, text="No network shares saved", bg=SLATE, fg=MUTED,
+                     font=(FONT, 8), anchor="w").pack(side="left", padx=8)
+            return
+        for i, (text, mounted) in enumerate(segs):
+            fg = "#6FE39A" if mounted else "#E86A6A"
+            padx = (8, 0) if i == 0 else (12, 0)
+            tk.Label(bar, text=text, bg=SLATE, fg=fg, font=(FONT, 8, "bold"),
+                     anchor="w").pack(side="left", padx=padx)
+
+    def _refresh_server_light(self):
+        """Re-check Server online/offline now (default share or any mounted share)."""
+        try:
+            srv, _ = engines.server_status(self.settings,
+                                           extra_roots=self._share_points(),
+                                           ismount=self._share_ismount())
+            self.status["server"] = srv
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.update_lights()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._refresh_shares_bar()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _build_bottom(self):
         b = tk.Frame(self.root, bg=MINT, height=62)
@@ -1226,6 +1274,7 @@ class BackupApp:
             self._draw_tile(mid)
         self.restyle_tiles()
         self.close_picker()
+        self._refresh_server_light()
         self.update_info()
         self.draw_execute()
 
@@ -1257,7 +1306,12 @@ class BackupApp:
             return
         last = engines.last_ok_time(self.log_entries, m["id"]) or "never"
         tr = "USB file copy" if m["transport"] == "usb" else "RS-232 serial capture"
-        self.info_var.set("%s  |  %s\nLast backup: %s" % (m["name"], tr, last))
+        dest = engines.format_dest_brief(m, self.settings, self.saved_mounts)
+        if dest:
+            self.info_var.set("%s  |  %s\nDest: %s  \u00b7  Last: %s" % (
+                m["name"], tr, dest, last))
+        else:
+            self.info_var.set("%s  |  %s\nLast backup: %s" % (m["name"], tr, last))
 
     def draw_execute(self):
         c = self.exec_canvas
@@ -1358,6 +1412,7 @@ class BackupApp:
                         self.mount_status = mounts
                         self.restyle_tiles()
                         self.draw_mount()
+                        self._refresh_shares_bar()
                 elif kind == "mounted":
                     self._finish_mount(payload)
                 elif kind == "net_scan":
@@ -1842,6 +1897,7 @@ class BackupApp:
             self._show_net_error_banner(shown)
         self.restyle_tiles()
         self.draw_mount()
+        self._refresh_server_light()
 
     def _picker_open_mounted_share(self, entry):
         """Close Browse Network and browse entry's mount point when the picker is open."""
@@ -1879,6 +1935,7 @@ class BackupApp:
         self._net_refresh_list()
         self._net_set_status("Removed %s" % (entry.get("name") or entry.get("share")))
         self.draw_mount()
+        self._refresh_server_light()
 
     # ---- status lights ----------------------------------------------------
     def _poll_mount_status(self):
@@ -1904,7 +1961,9 @@ class BackupApp:
             while not self._closing:
                 try:
                     usb = bool(engines.find_usb_volumes(self.settings["usb_media_root"]))
-                    srv, _ = engines.server_status(self.settings)
+                    srv, _ = engines.server_status(self.settings,
+                                                   extra_roots=self._share_points(),
+                                                   ismount=self._share_ismount())
                     mounts = self._poll_mount_status()
                     self.msg_q.put(("status", {"usb": usb, "server": srv, "mounts": mounts}))
                 except Exception:  # noqa: BLE001
@@ -1962,12 +2021,15 @@ class BackupApp:
         self.mounting = False
         self.mount_status = {r["id"]: bool(r.get("ok")) for r in results}
         try:
-            srv, _ = engines.server_status(self.settings)
+            srv, _ = engines.server_status(self.settings,
+                                           extra_roots=self._share_points(),
+                                           ismount=self._share_ismount())
             self.status["server"] = srv
         except Exception:  # noqa: BLE001
             pass
         self.update_info(engines.mount_summary(results))
         self.update_lights()
+        self._refresh_shares_bar()
         self.restyle_tiles()
         self.draw_mount()
         # If the dest picker is open, retry starting at server_mount now that it may be up.
