@@ -391,26 +391,58 @@ class OSKFocusManager:
     <FocusOut> is debounced so moving from Username to Password does not
     flicker the keyboard closed and open again. hide() cancels any pending
     debounce and is used when a dialog closes or the app exits.
+
+    In kiosk_mode the app normally stays compositor-fullscreen (flicker-free
+    on the 3.5" SPI panel). When the keyboard is shown, fullscreen is dropped
+    first so labwc's 'top'-layer wvkbd/squeekboard stacks above the app;
+    when the keyboard is hidden, fullscreen is restored.
     """
 
-    def __init__(self, root, debounce_ms=OSK_HIDE_DEBOUNCE_MS, set_visible=None):
+    def __init__(self, root, debounce_ms=OSK_HIDE_DEBOUNCE_MS, set_visible=None,
+                 kiosk_mode=False, on_osk_visibility_change=None):
         self.root = root
         self.debounce_ms = debounce_ms
         self._set_visible = set_visible or set_osk_visible
+        self.kiosk_mode = bool(kiosk_mode)
+        self._on_visibility_change = on_osk_visibility_change
         self._hide_after = None
         for cls in OSK_WIDGET_CLASSES:
             root.bind_class(cls, "<FocusIn>", self._on_focus_in, add="+")
             root.bind_class(cls, "<FocusOut>", self._on_focus_out, add="+")
             root.bind_class(cls, "<Button-1>", self._on_button, add="+")
 
+    def _set_kiosk_fullscreen(self, enabled):
+        """Toggle compositor fullscreen. No-op outside kiosk mode. Never raises."""
+        if not self.kiosk_mode:
+            return
+        try:
+            self.root.attributes("-fullscreen", bool(enabled))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _apply_visible(self, visible):
+        # Drop fullscreen *before* the OSK appears so it is not buried
+        # under a labwc fullscreen surface. Restore fullscreen *after*
+        # the OSK is hidden so the panel returns to a solid kiosk fill.
+        if visible:
+            self._set_kiosk_fullscreen(False)
+        self._set_visible(visible)
+        if not visible:
+            self._set_kiosk_fullscreen(True)
+        if self._on_visibility_change is not None:
+            try:
+                self._on_visibility_change(visible)
+            except Exception:  # noqa: BLE001
+                pass
+
     def show(self, _event=None):
         self.cancel_hide()
-        self._set_visible(True)
+        self._apply_visible(True)
 
     def hide(self, _event=None):
         """Hide immediately (dialog close / app exit)."""
         self.cancel_hide()
-        self._set_visible(False)
+        self._apply_visible(False)
 
     def cancel_hide(self):
         if self._hide_after is not None:
@@ -442,21 +474,21 @@ class OSKFocusManager:
         except Exception:  # noqa: BLE001
             widget = None
         if not is_osk_widget(widget):
-            self._set_visible(False)
+            self._apply_visible(False)
 
 
 # labwc (wlroots) stacks surfaces in this order (labwc#2926, Consolatis):
 #   background < bottom < normal windows < always-on-top
 #   < top < fullscreen windows < overlay < lockscreen
-# Squeekboard is hardcoded to the 'top' layer. Debian wvkbd 0.12/0.15 also
-# defaults to 'top' (and has no --wayland-layer flag). A Tkinter window that
-# requests compositor fullscreen becomes a fullscreen XWayland surface, so
-# the keyboard is drawn under the app -- the empty-looking frame Gary saw,
-# with app buttons covering the keys. A borderless 480x320+0+0 window fills
-# the SPI panel the same way but stays in the normal window stack, so both
-# a 'top' and an 'overlay' keyboard render above it.
+# Squeekboard and Debian wvkbd 0.12/0.15 both live on the 'top' layer, which
+# sits *under* a compositor-fullscreen XWayland surface. compositor
+# fullscreen is still the flicker-free way to fill a 3.5" ILI9486 SPI panel
+# (overrideredirect + a <Configure> geometry lock caused a continuous
+# ConfigureNotify/repaint loop on that ~11 fps display). OSKFocusManager
+# therefore stays fullscreen at rest, drops it *just before* showing the
+# keyboard so the 'top' layer is above the app, and restores it after hide.
 def apply_kiosk_window(root, windowed=False):
-    """Fill the 480x320 panel without becoming a labwc fullscreen surface."""
+    """Apply startup window mode. Kiosk uses compositor fullscreen (no override-redirect)."""
     try:
         if windowed:
             root.geometry("%dx%d" % (W, H))
@@ -467,44 +499,12 @@ def apply_kiosk_window(root, windowed=False):
             return "windowed"
         root.geometry("%dx%d+0+0" % (W, H))
         try:
-            root.attributes("-fullscreen", False)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            # Hide the title bar without asking the compositor for fullscreen.
-            root.overrideredirect(True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            # Never raise -topmost: always-on-top is unnecessary here and
-            # sits just below the 'top' layer on labwc.
-            root.attributes("-topmost", False)
+            root.attributes("-fullscreen", True)
         except Exception:  # noqa: BLE001
             pass
         return "kiosk"
     except Exception:  # noqa: BLE001
         return None
-
-
-def hold_kiosk_geometry(root, event=None, windowed=False, closing=False):
-    """Re-assert 480x320+0+0 if labwc shrinks us for a keyboard exclusive zone."""
-    if windowed or closing:
-        return False
-    try:
-        if event is not None and getattr(event, "widget", root) is not root:
-            return False
-        w = int(root.winfo_width())
-        h = int(root.winfo_height())
-        x = int(root.winfo_x())
-        y = int(root.winfo_y())
-        if w <= 1 and h <= 1:          # pre-map configure
-            return False
-        if w == W and h == H and x == 0 and y == 0:
-            return False
-        root.geometry("%dx%d+0+0" % (W, H))
-        return True
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
@@ -604,8 +604,6 @@ class BackupApp:
         root.configure(bg=MINT)
         self.windowed = windowed
         apply_kiosk_window(root, windowed=windowed)
-        if not windowed:
-            root.bind("<Configure>", self._on_root_configure, add="+")
         root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self._build_header()
         self._build_bottom()      # packed before tiles so they never get squeezed out
@@ -614,7 +612,7 @@ class BackupApp:
         self._build_log_view()
         self._build_picker()
         self._build_net()
-        self.osk = OSKFocusManager(root)
+        self.osk = OSKFocusManager(root, kiosk_mode=not windowed)
         self._start_status_thread()
         self.draw_execute()
         self.update_info()
@@ -627,12 +625,6 @@ class BackupApp:
                 osk.hide()
             except Exception:  # noqa: BLE001
                 pass
-
-    def _on_root_configure(self, event=None):
-        hold_kiosk_geometry(
-            self.root, event=event,
-            windowed=getattr(self, "windowed", False),
-            closing=getattr(self, "_closing", False))
 
     # ---- layout -----------------------------------------------------------
     def _build_header(self):
