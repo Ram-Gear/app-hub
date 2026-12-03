@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import signal
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -35,6 +36,119 @@ TEXT = "#1D2B33"
 W, H = 480, 320
 FONT = "DejaVu Sans"
 CORNER_R = 12           # rounded-corner radius (px) for tiles and Execute
+
+# Squeekboard (labwc on-screen keyboard). Keep text dialogs in the top half
+# of the 480x320 screen so the keyboard sliding up from the bottom does not
+# cover the active Entry fields.
+OSK_HIDE_DEBOUNCE_MS = 150
+OSK_SAFE_DIALOG_H = 176
+OSK_WIDGET_CLASSES = ("Entry", "TEntry", "Text")
+
+
+def is_osk_widget(widget):
+    """True if widget is a text entry that should show the on-screen keyboard."""
+    if widget is None:
+        return False
+    try:
+        cls = widget.winfo_class()
+    except Exception:  # noqa: BLE001  mock / already-destroyed widget
+        cls = getattr(widget, "winfo_class", lambda: "")()
+        if not cls:
+            cls = type(widget).__name__
+    return cls in OSK_WIDGET_CLASSES
+
+
+def set_osk_visible(visible, popen=None):
+    """Show or hide Squeekboard via DBus. Never blocks and never raises.
+
+    Tries `busctl --user ... SetVisible b true|false` first, then falls back
+    to `dbus-send`. Missing binaries or a missing DBus session are a no-op
+    so the app still runs on a desktop without Squeekboard.
+    """
+    launcher = popen if popen is not None else subprocess.Popen
+    flag = "true" if visible else "false"
+    busctl_cmd = [
+        "busctl", "--user", "call",
+        "sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0",
+        "SetVisible", "b", flag,
+    ]
+    dbus_cmd = [
+        "dbus-send", "--session", "--type=method_call",
+        "--dest=sm.puri.OSK0", "/sm/puri/OSK0",
+        "sm.puri.OSK0.SetVisible", "boolean:%s" % flag,
+    ]
+    try:
+        launcher(busctl_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "busctl"
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        launcher(dbus_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "dbus-send"
+    except (FileNotFoundError, OSError):
+        return None
+
+
+class OSKFocusManager:
+    """Show Squeekboard on Entry/TEntry/Text focus; hide it when focus leaves.
+
+    <FocusOut> is debounced so moving from Username to Password does not
+    flicker the keyboard closed and open again. hide() cancels any pending
+    debounce and is used when a dialog closes or the app exits.
+    """
+
+    def __init__(self, root, debounce_ms=OSK_HIDE_DEBOUNCE_MS, set_visible=None):
+        self.root = root
+        self.debounce_ms = debounce_ms
+        self._set_visible = set_visible or set_osk_visible
+        self._hide_after = None
+        for cls in OSK_WIDGET_CLASSES:
+            root.bind_class(cls, "<FocusIn>", self._on_focus_in, add="+")
+            root.bind_class(cls, "<FocusOut>", self._on_focus_out, add="+")
+            root.bind_class(cls, "<Button-1>", self._on_button, add="+")
+
+    def show(self, _event=None):
+        self.cancel_hide()
+        self._set_visible(True)
+
+    def hide(self, _event=None):
+        """Hide immediately (dialog close / app exit)."""
+        self.cancel_hide()
+        self._set_visible(False)
+
+    def cancel_hide(self):
+        if self._hide_after is not None:
+            try:
+                self.root.after_cancel(self._hide_after)
+            except Exception:  # noqa: BLE001
+                pass
+            self._hide_after = None
+
+    def _on_focus_in(self, _event=None):
+        self.show()
+
+    def _on_button(self, _event=None):
+        # Tapping an already-focused Entry still ensures the keyboard is up.
+        self.show()
+
+    def _on_focus_out(self, _event=None):
+        self.cancel_hide()
+        try:
+            self._hide_after = self.root.after(self.debounce_ms, self._hide_if_unfocused)
+        except Exception:  # noqa: BLE001
+            self._hide_after = None
+            self._hide_if_unfocused()
+
+    def _hide_if_unfocused(self):
+        self._hide_after = None
+        try:
+            widget = self.root.focus_get()
+        except Exception:  # noqa: BLE001
+            widget = None
+        if not is_osk_widget(widget):
+            self._set_visible(False)
 
 
 def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
@@ -145,10 +259,19 @@ class BackupApp:
         self._build_log_view()
         self._build_picker()
         self._build_net()
+        self.osk = OSKFocusManager(root)
         self._start_status_thread()
         self.draw_execute()
         self.update_info()
         root.after(100, self.poll)
+
+    def _hide_osk(self):
+        osk = getattr(self, "osk", None)
+        if osk is not None:
+            try:
+                osk.hide()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- layout -----------------------------------------------------------
     def _build_header(self):
@@ -589,7 +712,9 @@ class BackupApp:
         m = self.picker_machine
         default = (m or {}).get("id") or "new-folder"
         self.nf_var.set(default)
-        self.nf_frame.place(x=20, y=70, relwidth=1, width=-40, height=130)
+        # Sit just under the picker header so Squeekboard at the bottom
+        # of the 480x320 screen does not cover the name field.
+        self.nf_frame.place(x=16, y=36, relwidth=1, width=-32, height=118)
         self.nf_frame.lift()
         self.nf_entry.focus_set()
         self.nf_entry.select_range(0, "end")
@@ -599,6 +724,7 @@ class BackupApp:
             self.nf_frame.place_forget()
         except Exception:  # noqa: BLE001  may be called before widgets exist
             pass
+        self._hide_osk()
 
     def _picker_create_folder(self):
         name = self.nf_var.get()
@@ -857,7 +983,7 @@ class BackupApp:
         d = self.cred_frame = tk.Frame(self.net_frame, bg=SLATE_DARK)
         self.cred_title = tk.Label(d, text="", bg=SLATE_DARK, fg="white",
                                    font=(FONT, 10, "bold"), anchor="w")
-        self.cred_title.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 2))
+        self.cred_title.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 2))
         d.columnconfigure(1, weight=1)
         self.cred_share_var = tk.StringVar()
         self.cred_name_var = tk.StringVar()
@@ -885,11 +1011,11 @@ class BackupApp:
         self.cred_user_entry = row(4, "Username", self.cred_user_var)
         self.cred_pass_entry = row(5, "Password", self.cred_pass_var, show="*")
         btns = tk.Frame(d, bg=SLATE_DARK)
-        btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 6))
-        RoundButton(btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100, height=38,
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 4))
+        RoundButton(btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100, height=36,
                     parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x", padx=(0, 4))
         RoundButton(btns, "Back", self._net_dialog_close, bg=SLATE, font_size=11, width=100,
-                    height=38, parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x",
+                    height=36, parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x",
                                                           padx=(4, 0))
 
     def _cred_guest_toggle(self):
@@ -920,7 +1046,8 @@ class BackupApp:
             self.cred_title.config(text="Mount any share: //ip/share or ip:/path")
         else:
             self.cred_title.config(text="Mount  %s" % (info or {}).get("share", ""))
-        self.cred_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        # Top-half overlay (not full-screen) so Squeekboard does not hide fields.
+        self.cred_frame.place(x=0, y=0, relwidth=1, height=OSK_SAFE_DIALOG_H)
         self.cred_frame.lift()
         first = self.cred_share_entry if mode == "manual" else (
             self.cred_name_entry if mode == "host" else self.cred_user_entry)
@@ -928,6 +1055,7 @@ class BackupApp:
 
     def _net_dialog_close(self):
         self.cred_frame.place_forget()
+        self._hide_osk()
 
     def _net_dialog_ok(self):
         mode, info = self.net_dialog["mode"], self.net_dialog["info"]
@@ -962,6 +1090,7 @@ class BackupApp:
         self._net_set_status("%d saved" % len(self.saved_mounts))
 
     def hide_net(self):
+        self._net_dialog_close()
         self.net_frame.place_forget()
         if self.picker_machine is not None and self.picker_roots_view:
             self._picker_show_roots()
@@ -1195,6 +1324,7 @@ class BackupApp:
             return
         self._closing = True
         self.cancel_event.set()
+        self._hide_osk()
         if self.rotator:
             self.rotator.restore()
         try:
