@@ -917,8 +917,9 @@ class BackupApp:
         qwrap = tk.Frame(self.picker_frame, bg=MINT, height=58)
         qwrap.pack(side="top", fill="x", padx=6, pady=(3, 0))
         qwrap.pack_propagate(False)
-        tk.Label(qwrap, text="Queued dirs  (\u2715 to remove)", bg=MINT, fg=TEXT,
-                 font=(FONT, 8, "bold"), anchor="w").pack(side="top", fill="x")
+        self.pq_label = tk.Label(qwrap, text="Queued source dirs  (\u2715 to remove)",
+                                 bg=MINT, fg=TEXT, font=(FONT, 8, "bold"), anchor="w")
+        self.pq_label.pack(side="top", fill="x")
         self.pq_canvas = tk.Canvas(qwrap, bg="white", highlightthickness=0, height=42, bd=0)
         self.pq_canvas.pack(side="top", fill="both", expand=True)
         self.pq_inner = tk.Frame(self.pq_canvas, bg="white")
@@ -997,10 +998,17 @@ class BackupApp:
             self.picker_cwd = engines.picker_start_dir(m, self.settings)
             self.picker_server_ok = True
         else:
-            start = engines.dest_start_dir(m, self.settings, extra_roots=self._share_points())
-            self.picker_server_ok = start is not None
-            self.picker_cwd = start or (self.settings.get("server_mount") or "/")
+            cwd = os.path.normpath(self.picker_cwd or "")
+            if cwd and os.path.isdir(cwd) and engines.under_any(cwd, self._dest_roots()):
+                # Already browsing a valid dest folder (e.g. HTDocs/art via Shares).
+                self.picker_cwd = cwd
+                self.picker_server_ok = True
+            else:
+                start = engines.dest_start_dir(m, self.settings, extra_roots=self._share_points())
+                self.picker_server_ok = start is not None
+                self.picker_cwd = start or (self.settings.get("server_mount") or "/")
         self.picker_dest_explicit = False
+        self._pq_set_label()
         self._picker_refresh_list()
         self._refresh_queued()
         self._picker_update_header()
@@ -1044,11 +1052,26 @@ class BackupApp:
             for row in rows:
                 self.picker_list.insert("end", row)
 
+    def _pq_set_label(self):
+        """Update the queue/destination caption above the queued box."""
+        lbl = getattr(self, "pq_label", None)
+        if lbl is None:
+            return
+        if self.picker_mode == "dest":
+            text = "Backup destination"
+        else:
+            text = "Queued source dirs  (\u2715 to remove)"
+        try:
+            lbl.config(text=text)
+        except Exception:  # noqa: BLE001  test stubs / destroyed widget
+            pass
+
     def _refresh_queued(self):
+        self._pq_set_label()
         for w in self.pq_inner.winfo_children():
             w.destroy()
         if self.picker_mode == "dest":
-            dest = self.picker_dest or "(not set)"
+            dest = self.picker_dest or self.picker_cwd or "(not set)"
             if len(dest) > 40:
                 dest = "\u2026" + dest[-39:]
             row = tk.Frame(self.pq_inner, bg="white")
@@ -1543,28 +1566,37 @@ class BackupApp:
 
     def _build_net_dialog(self):
         d = self.cred_frame = tk.Frame(self.net_frame, bg=SLATE_DARK)
-        # Pinned above the keyboard: cred_frame covers header net_status, so
-        # validation errors must live inside the dialog itself.
+        # Pinned above the keyboard. Scroll arrows live in this top header so
+        # they stay tappable when wvkbd (-L 140) covers y>=180, even if dropping
+        # fullscreen reveals a title bar that eats a few more pixels.
+        # cred_frame covers header net_status, so validation errors stay here.
+        head = tk.Frame(d, bg=SLATE_DARK, height=44)
+        head.pack(side="top", fill="x")
+        head.pack_propagate(False)
+        self.cred_down_btn = RoundButton(
+            head, "\u25bc", lambda: self.cred_canvas.yview_scroll(3, "units"),
+            bg=SLATE, font_size=14, width=48, height=40,
+            parent_bg=SLATE_DARK)
+        self.cred_down_btn.pack(side="right", padx=(2, 4), pady=2)
+        self.cred_up_btn = RoundButton(
+            head, "\u25b2", lambda: self.cred_canvas.yview_scroll(-3, "units"),
+            bg=SLATE, font_size=14, width=48, height=40,
+            parent_bg=SLATE_DARK)
+        self.cred_up_btn.pack(side="right", padx=(2, 2), pady=2)
         self.cred_err = tk.Label(
-            d, text="", bg=SLATE_DARK, fg=ERR_RED, font=(FONT, 8, "bold"),
-            wraplength=440, justify="left", anchor="w")
-        self.cred_err.pack(side="top", fill="x", padx=8, pady=(3, 0))
+            head, text="", bg=SLATE_DARK, fg=ERR_RED, font=(FONT, 8, "bold"),
+            wraplength=360, justify="left", anchor="w")
+        self.cred_err.pack(side="left", fill="both", expand=True, padx=8, pady=2)
 
         body = tk.Frame(d, bg=SLATE_DARK)
         body.pack(side="top", fill="both", expand=True)
 
-        rail = tk.Frame(body, bg=SLATE_DARK, width=36)
+        rail = tk.Frame(body, bg=SLATE_DARK, width=32)
         rail.pack(side="right", fill="y")
         rail.pack_propagate(False)
 
         self.cred_canvas = tk.Canvas(body, bg=SLATE_DARK, highlightthickness=0, bd=0)
         self.cred_canvas.pack(side="left", fill="both", expand=True)
-        RoundButton(rail, "\u25b2", lambda: self.cred_canvas.yview_scroll(-3, "units"),
-                    bg=SLATE, font_size=10, width=32, height=36,
-                    parent_bg=SLATE_DARK).pack(side="top", pady=(2, 0))
-        RoundButton(rail, "\u25bc", lambda: self.cred_canvas.yview_scroll(3, "units"),
-                    bg=SLATE, font_size=10, width=32, height=36,
-                    parent_bg=SLATE_DARK).pack(side="bottom", pady=(0, 2))
         try:
             self.cred_scroll = tk.Scrollbar(
                 rail, orient="vertical", width=26, command=self.cred_canvas.yview,
@@ -1595,7 +1627,6 @@ class BackupApp:
         self.cred_name_var = tk.StringVar()
         self.cred_user_var = tk.StringVar()
         self.cred_pass_var = tk.StringVar()
-        self.cred_guest_var = tk.BooleanVar(value=True)
         self.cred_rows = {}
 
         def row(r, label, var, show=None):
@@ -1617,17 +1648,10 @@ class BackupApp:
 
         self.cred_share_entry = row(1, "Share", self.cred_share_var)
         self.cred_name_entry = row(2, "Share name", self.cred_name_var)
-        self.cred_guest_chk = tk.Checkbutton(
-            inner, text="Guest (no login)", variable=self.cred_guest_var,
-            command=self._on_cred_guest, bg=SLATE_DARK, fg="white",
-            selectcolor=SLATE, activebackground=SLATE_DARK,
-            activeforeground="white", font=(FONT, 10, "bold"), bd=0, highlightthickness=0)
-        self.cred_guest_chk.grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=2)
-        bind_entry_dialog_keys(self.cred_guest_chk, self._net_dialog_ok, self._net_dialog_close)
-        self.cred_user_entry = row(4, "Username", self.cred_user_var)
-        self.cred_pass_entry = row(5, "Password", self.cred_pass_var, show="*")
+        self.cred_user_entry = row(3, "Username", self.cred_user_var)
+        self.cred_pass_entry = row(4, "Password", self.cred_pass_var, show="*")
         btns = tk.Frame(inner, bg=SLATE_DARK)
-        btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 4))
+        btns.grid(row=5, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 4))
         self.cred_mount_btn = RoundButton(
             btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100,
             height=36, parent_bg=SLATE_DARK)
@@ -1687,10 +1711,6 @@ class BackupApp:
         except tk.TclError:
             pass
 
-    def _on_cred_guest(self):
-        self._cred_clear_error()
-        self._cred_guest_toggle()
-
     def _net_show_dialog_error(self, text):
         """Surface a validation error inside cred_frame (covers header net_status)."""
         shown = text or ""
@@ -1718,11 +1738,6 @@ class BackupApp:
         except tk.TclError:
             pass
 
-    def _cred_guest_toggle(self):
-        state = "disabled" if self.cred_guest_var.get() else "normal"
-        self.cred_user_entry.config(state=state)
-        self.cred_pass_entry.config(state=state)
-
     def _cred_show_row(self, label, visible):
         lab, ent, r = self.cred_rows[label]
         if visible:
@@ -1742,8 +1757,6 @@ class BackupApp:
         self.net_dialog = {"mode": mode, "info": info}
         for v in (self.cred_share_var, self.cred_name_var, self.cred_user_var, self.cred_pass_var):
             v.set("")
-        self.cred_guest_var.set(True)
-        self._cred_guest_toggle()
         self._cred_show_row("Share", mode == "manual")
         self._cred_show_row("Share name", mode == "host")
         self._cred_clear_error()
@@ -1751,8 +1764,9 @@ class BackupApp:
             self.cred_title.config(text="Mount any share: //ip/share or ip:/path")
         else:
             self.cred_title.config(text="Mount  %s" % (info or {}).get("share", ""))
-        # Top-half overlay (not full-screen) so Squeekboard does not hide fields.
-        self.cred_frame.place(x=0, y=0, relwidth=1, height=OSK_SAFE_DIALOG_H)
+        # Compact overlay at the very top so fields and scroll arrows stay
+        # above wvkbd (and any title bar that appears when fullscreen drops).
+        self.cred_frame.place(x=0, y=2, relwidth=1, height=OSK_SAFE_DIALOG_H)
         self.cred_frame.lift()
         try:
             self.cred_canvas.yview_moveto(0)
@@ -1781,10 +1795,10 @@ class BackupApp:
             if info.get("needs_auth"):
                 self._net_show_dialog_error("Add the share: //ip/ShareName")
                 return
-        guest = bool(self.cred_guest_var.get())
+        guest = False  # always authenticate with the entered username/password
         user = self.cred_user_var.get().strip()
-        if info.get("type") == "smb" and not guest and not user:
-            self._net_show_dialog_error("Enter a username or tick Guest")
+        if info.get("type") == "smb" and not user:
+            self._net_show_dialog_error("Enter a username")
             return
         try:
             entry = engines.make_mount_entry(
