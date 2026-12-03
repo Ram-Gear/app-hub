@@ -644,6 +644,7 @@ class BackupApp:
         self.picker_queue = []
         self.picker_mode = "source"   # "source" | "dest"
         self.picker_dest = ""         # staged server_subfolder
+        self.picker_dest_explicit = False
         self.picker_server_ok = True
         self.mount_status = {}        # machine id (or "server") -> bool
         self.mounting = False
@@ -812,15 +813,7 @@ class BackupApp:
 
     def _tile_text(self, m):
         mounted = self.mount_status.get(m["id"]) if m.get("mount") else None
-        label = engines.tile_text(m, mounted=mounted)
-        # Configured 2-line tiles (name + transport) get a short dest hint.
-        # Tiles that already have a 3-line mount badge stay as they are.
-        if m.get("configured") and label.count("\n") < 2:
-            dest = engines.format_dest_label(m, self.settings, self.saved_mounts)
-            if dest and not dest.endswith("(not set)"):
-                hint = dest[6:] if dest.startswith("Dest: ") else dest
-                label += "\n" + hint
-        return label
+        return engines.tile_text(m, mounted=mounted)
 
     def restyle_tiles(self):
         for m in self.machines[:6]:
@@ -969,6 +962,7 @@ class BackupApp:
         self.picker_machine = m
         self.picker_queue = list(m.get("source_dirs") or [])
         self.picker_dest = m.get("server_subfolder") or ""
+        self.picker_dest_explicit = False
         self._hide_new_folder()
         self.picker_frame.place(x=0, y=0, relwidth=1, relheight=1)
         self.picker_frame.lift()
@@ -1006,6 +1000,7 @@ class BackupApp:
             start = engines.dest_start_dir(m, self.settings, extra_roots=self._share_points())
             self.picker_server_ok = start is not None
             self.picker_cwd = start or (self.settings.get("server_mount") or "/")
+        self.picker_dest_explicit = False
         self._picker_refresh_list()
         self._refresh_queued()
         self._picker_update_header()
@@ -1136,6 +1131,7 @@ class BackupApp:
     def _picker_enter_path(self, path):
         """Leave the Shares list and browse directories at path."""
         self.picker_cwd = os.path.normpath(path)
+        self.picker_dest_explicit = False
         self.picker_roots_view = False
         self.picker_server_ok = True
         self._picker_refresh_list()
@@ -1193,6 +1189,7 @@ class BackupApp:
         if not os.path.isdir(nxt):
             return
         self.picker_cwd = os.path.normpath(nxt)
+        self.picker_dest_explicit = False
         self._picker_refresh_list()
         self._picker_update_header()
 
@@ -1237,6 +1234,7 @@ class BackupApp:
             self._picker_update_header("Must be under the server or a mounted share")
             return
         self.picker_dest = sub
+        self.picker_dest_explicit = True
         self._refresh_queued()
         self._picker_update_header("Dest set  %s" % sub)
 
@@ -1274,6 +1272,7 @@ class BackupApp:
         sub = engines.dest_subfolder_for(path, server, extra_roots=shares)
         if sub is not None:
             self.picker_dest = sub
+            self.picker_dest_explicit = True
         self._hide_new_folder()
         self._picker_refresh_list()
         self._refresh_queued()
@@ -1287,6 +1286,16 @@ class BackupApp:
         if usb and not self.picker_queue:
             self._picker_update_header("Add at least one folder")
             return
+        if (self.picker_mode == "dest"
+                and not self.picker_dest_explicit
+                and not self.picker_roots_view
+                and self.picker_server_ok
+                and self.picker_cwd):
+            sub = engines.dest_subfolder_for(
+                self.picker_cwd, self.settings.get("server_mount"),
+                extra_roots=self._share_points())
+            if sub is not None:
+                self.picker_dest = sub
         if not self.picker_dest:
             self._picker_update_header("Set a destination folder")
             return
