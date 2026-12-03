@@ -9,10 +9,12 @@ import logging
 import math
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 
 import engines
@@ -37,12 +39,32 @@ W, H = 480, 320
 FONT = "DejaVu Sans"
 CORNER_R = 12           # rounded-corner radius (px) for tiles and Execute
 
-# Squeekboard (labwc on-screen keyboard). Keep text dialogs in the top half
-# of the 480x320 screen so the keyboard sliding up from the bottom does not
-# cover the active Entry fields.
+# On-screen keyboard (labwc).  Primary backend: wvkbd-mobintl (signal driven,
+# draws keys at a fixed pixel height so it is usable on 480x320).  Fallback:
+# Squeekboard over DBus.  Keep text dialogs in the top half of the 480x320
+# screen so the ~140px keyboard at the bottom does not cover the Entry fields.
 OSK_HIDE_DEBOUNCE_MS = 150
 OSK_SAFE_DIALOG_H = 176
 OSK_WIDGET_CLASSES = ("Entry", "TEntry", "Text")
+
+WVKBD_BIN = "wvkbd-mobintl"
+WVKBD_LANDSCAPE_H = 140      # px, bottom of the 320px screen
+# wvkbd only unblocks SIGUSR1/2 (signalfd) after its Wayland setup; a signal
+# sent earlier would hit the default action and kill it.  Never signal a
+# freshly spawned process before this many seconds have passed.
+WVKBD_READY_S = 1.5
+# Ram-Gear colours (rrggbb).  Flags are all present in Debian's wvkbd 0.15.
+WVKBD_ARGS_FULL = [
+    "-L", str(WVKBD_LANDSCAPE_H), "-R", str(CORNER_R),
+    "--bg", SLATE_DARK.lstrip("#"),
+    "--fg", SLATE.lstrip("#"),
+    "--fg-sp", TEAL_SEL.lstrip("#"),
+    "--press", TEAL.lstrip("#"),
+    "--press-sp", TEAL.lstrip("#"),
+    "--text", MINT.lstrip("#"),
+    "--text-sp", MINT.lstrip("#"),
+]
+WVKBD_ARGS_MINIMAL = ["-L", str(WVKBD_LANDSCAPE_H)]
 
 
 def is_osk_widget(widget):
@@ -58,7 +80,7 @@ def is_osk_widget(widget):
     return cls in OSK_WIDGET_CLASSES
 
 
-def set_osk_visible(visible, popen=None):
+def _squeekboard_set_visible(visible, popen=None):
     """Show or hide Squeekboard via DBus. Never blocks and never raises.
 
     Tries `busctl --user ... SetVisible b true|false` first, then falls back
@@ -91,8 +113,231 @@ def set_osk_visible(visible, popen=None):
         return None
 
 
+def _find_external_wvkbd():
+    """PIDs of wvkbd-mobintl processes we did not spawn (scans /proc, no fork)."""
+    pids = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return pids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % name) as fh:
+                if fh.read().strip() == WVKBD_BIN:
+                    pids.append(int(name))
+        except OSError:
+            continue
+    return pids
+
+
+class WvkbdController:
+    """Drive wvkbd-mobintl: launch visible once, then SIGUSR2 show / SIGUSR1 hide.
+
+    Everything is non-blocking and exception-safe.  All collaborators are
+    injectable so it can be unit-tested without a Wayland session.
+    """
+
+    def __init__(self, popen=None, which=None, clock=None, find_external=None,
+                 kill=None, timer=None):
+        self._popen = popen
+        self._which = which or shutil.which
+        self._clock = clock or time.monotonic
+        self._find_external = find_external or _find_external_wvkbd
+        self._kill = kill or os.kill
+        self._timer = timer or self._default_timer
+        self.proc = None
+        self.spawned_at = None
+        self.visible = False          # what we believe wvkbd is showing
+        self.want_visible = False     # latest request (applied once ready)
+        self.args_level = 0           # 0 = full Ram-Gear args, 1 = minimal
+        self.failed = False           # wvkbd unusable -> use Squeekboard
+        self._timer_pending = False
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _default_timer(delay, fn):
+        t = threading.Timer(delay, fn)
+        t.daemon = True
+        t.start()
+        return t
+
+    def available(self):
+        return (not self.failed) and bool(self._which(WVKBD_BIN))
+
+    def _alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _spawn(self):
+        args = WVKBD_ARGS_FULL if self.args_level == 0 else WVKBD_ARGS_MINIMAL
+        launcher = self._popen if self._popen is not None else subprocess.Popen
+        # Launched visible (no --hidden): the first show needs no signal.
+        self.proc = launcher(
+            [WVKBD_BIN] + list(args),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True)
+        self.spawned_at = self._clock()
+        self.visible = True
+        try:
+            self._timer(WVKBD_READY_S + 0.25, self._verify)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _verify(self):
+        """Shortly after launch: if wvkbd died, retry once, else fall back."""
+        try:
+            with self._lock:
+                self._check_crash()
+                if not self.want_visible or self._alive():
+                    return
+                if self.failed:
+                    global _osk_last_backend
+                    if _squeekboard_set_visible(True):
+                        _osk_last_backend = "squeekboard"
+                    return
+                self._spawn()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _signal(self, sig):
+        """Signal our own process, or an externally started wvkbd."""
+        if self._alive():
+            self.proc.send_signal(sig)
+            return True
+        sent = False
+        for pid in self._find_external():
+            try:
+                self._kill(pid, sig)
+                sent = True
+            except OSError:
+                pass
+        return sent
+
+    def _check_crash(self):
+        """If our wvkbd died right after launch, retry with minimal flags once."""
+        if self.proc is None or self.proc.poll() is None:
+            return
+        quick = (self.spawned_at is not None and
+                 self._clock() - self.spawned_at < 5.0)
+        self.proc = None
+        self.visible = False
+        if quick:
+            if self.args_level == 0:
+                self.args_level = 1      # unknown flag on this wvkbd build?
+            else:
+                self.failed = True       # still dying: no Wayland / no vkbd
+        # A late exit (user killed it) just respawns with the same args.
+
+    def _apply(self):
+        """Bring wvkbd to want_visible; defer signals until it is ready."""
+        with self._lock:
+            self._timer_pending = False
+            if self.want_visible == self.visible and self._alive():
+                return
+            if self._alive():
+                age = self._clock() - self.spawned_at
+                if age < WVKBD_READY_S:
+                    self._schedule(WVKBD_READY_S - age + 0.05)
+                    return
+            else:
+                ext = self._find_external()
+                if not ext:
+                    if self.want_visible:
+                        self._spawn()
+                    return
+            sig = signal.SIGUSR2 if self.want_visible else signal.SIGUSR1
+            if self._signal(sig):
+                self.visible = self.want_visible
+
+    def _schedule(self, delay):
+        if self._timer_pending:
+            return
+        self._timer_pending = True
+        try:
+            self._timer(delay, self._apply)
+        except Exception:  # noqa: BLE001
+            self._timer_pending = False
+
+    def set_visible(self, visible):
+        try:
+            with self._lock:
+                self.want_visible = bool(visible)
+                self._check_crash()
+                if self.failed:
+                    return False
+                if not self._alive():
+                    ext = self._find_external()
+                    if ext:
+                        # Not ours: state unknown, always send the signal.
+                        self.visible = not self.want_visible
+                    elif self.want_visible:
+                        self._spawn()
+                        return True
+                    else:
+                        return True      # hide with nothing running: done
+                self._apply()
+                return True
+        except Exception:  # noqa: BLE001 - never break Tkinter
+            return False
+
+    def shutdown(self):
+        """App exit: terminate the keyboard we spawned (or hide a foreign one)."""
+        try:
+            with self._lock:
+                self.want_visible = False
+                if self._alive():
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+                    self.proc = None
+                    self.visible = False
+                else:
+                    self._signal(signal.SIGUSR1)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_WVKBD = WvkbdController()
+_osk_last_backend = None   # "wvkbd" or "squeekboard": hide goes where show went
+
+
+def set_osk_visible(visible, popen=None, controller=None, which=None):
+    """Show/hide the on-screen keyboard. Never blocks and never raises.
+
+    Primary backend: wvkbd-mobintl (when installed).  Fallback: Squeekboard
+    DBus.  Returns the backend used: "wvkbd", "busctl", "dbus-send" or None.
+    """
+    global _osk_last_backend
+    try:
+        ctl = controller or _WVKBD
+        if which is not None:
+            ctl._which = which
+        use_wvkbd = ctl.available()
+        if not visible and _osk_last_backend == "squeekboard":
+            use_wvkbd = False       # it was shown via DBus, hide it the same way
+        if use_wvkbd and ctl.set_visible(visible):
+            _osk_last_backend = "wvkbd"
+            return "wvkbd"
+        used = _squeekboard_set_visible(visible, popen=popen)
+        if used:
+            _osk_last_backend = "squeekboard"
+        return used
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def shutdown_osk(controller=None):
+    """Terminate our wvkbd (if any) and hide Squeekboard.  Never raises."""
+    try:
+        (controller or _WVKBD).shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class OSKFocusManager:
-    """Show Squeekboard on Entry/TEntry/Text focus; hide it when focus leaves.
+    """Show the on-screen keyboard on Entry/TEntry/Text focus; hide it when focus leaves.
 
     <FocusOut> is debounced so moving from Username to Password does not
     flicker the keyboard closed and open again. hide() cancels any pending
@@ -1325,6 +1570,7 @@ class BackupApp:
         self._closing = True
         self.cancel_event.set()
         self._hide_osk()
+        shutdown_osk()
         if self.rotator:
             self.rotator.restore()
         try:
