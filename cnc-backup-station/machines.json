@@ -1,0 +1,73 @@
+{
+  "settings": {
+    "server_mount": "/mnt/cnc-backups",
+    "require_server_mount": true,
+    "usb_media_root": "/media",
+    "display_output": "SPI-1",
+    "launch_transform": "normal",
+    "exit_transform": "90",
+    "log_file": "backup_log.json",
+    "max_log_entries": 20
+  },
+  "machines": [
+    {
+      "id": "okuma-es-l10",
+      "name": "Okuma ES-L10",
+      "transport": "usb",
+      "required_paths": ["MD1"],
+      "source_dirs": ["MD1"],
+      "server_subfolder": "Okuma-ES-L10",
+      "configured": true
+    },
+    {
+      "id": "okuma-lb45",
+      "name": "Okuma LB45",
+      "transport": "usb",
+      "required_paths": ["MD1"],
+      "source_dirs": ["MD1"],
+      "server_subfolder": "Okuma-LB45",
+      "configured": true
+    },
+    {
+      "id": "liebherr-lc1002",
+      "name": "Liebherr LC 1002",
+      "transport": "serial",
+      "serial_port": "/dev/ttyUSB0",
+      "baudrate": 1200,
+      "bytesize": 7,
+      "parity": "E",
+      "stopbits": 2,
+      "xonxoff": false,
+      "idle_timeout_sec": 5,
+      "server_subfolder": "Liebherr-LC1002",
+      "configured": true
+    },
+    {
+      "id": "machine-4",
+      "name": "Machine 4",
+      "transport": "usb",
+      "required_paths": [],
+      "source_dirs": [],
+      "server_subfolder": "Machine-4",
+      "configured": false
+    },
+    {
+      "id": "machine-5",
+      "name": "Machine 5",
+      "transport": "usb",
+      "required_paths": [],
+      "source_dirs": [],
+      "server_subfolder": "Machine-5",
+      "configured": false
+    },
+    {
+      "id": "machine-6",
+      "name": "Machine 6",
+      "transport": "usb",
+      "required_paths": [],
+      "source_dirs": [],
+      "server_subfolder": "Machine-6",
+      "configured": false
+    }
+  ]
+}
