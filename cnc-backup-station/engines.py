@@ -5,6 +5,7 @@ can be unit tested headless. The tkinter UI lives in backup_station.py.
 """
 import atexit
 import datetime
+import errno
 import ipaddress
 import json
 import logging
@@ -223,23 +224,43 @@ def picker_target(cwd, highlighted):
     return cwd
 
 
-def list_picker_entries(cwd, stop_at=None):
-    """Listbox rows: '..' (if not at / or stop_at) plus sorted non-hidden subdirectories with a trailing /."""
+def list_picker_dir(cwd, stop_at=None):
+    """Listbox rows and an optional error: (rows, error_or_None).
+
+    rows are '..' (if not at / or stop_at) plus sorted non-hidden
+    subdirectories with a trailing /. A permission or I/O error is
+    returned as a message instead of being swallowed as an empty list.
+    """
     cwd = os.path.normpath(cwd or "/")
     names = []
+    err = None
     try:
         for name in sorted(os.listdir(cwd), key=lambda s: s.lower()):
             if name.startswith("."):
                 continue
             if os.path.isdir(os.path.join(cwd, name)):
                 names.append(name + "/")
-    except OSError:
-        pass
+    except OSError as exc:
+        err = listdir_error_message(cwd, exc)
     at_root = cwd in (os.sep, "/")
     at_stop = bool(stop_at) and cwd == os.path.normpath(stop_at)
     if not at_root and not at_stop:
-        return [".."] + names
-    return names
+        return [".."] + names, err
+    return names, err
+
+
+def listdir_error_message(cwd, exc):
+    """Human-readable reason os.listdir failed on cwd."""
+    en = getattr(exc, "errno", None)
+    if isinstance(exc, PermissionError) or en == errno.EACCES:
+        return "Permission denied listing %s" % cwd
+    return "Cannot list %s: %s" % (cwd, exc)
+
+
+def list_picker_entries(cwd, stop_at=None):
+    """Listbox rows: '..' (if not at / or stop_at) plus sorted non-hidden subdirectories with a trailing /."""
+    rows, _err = list_picker_dir(cwd, stop_at=stop_at)
+    return rows
 
 
 def queue_add(queue, entry):
@@ -382,14 +403,93 @@ def infer_mount_type(mount_cfg):
     return "cifs"
 
 
-def is_share_mounted(mount_cfg, ismount=os.path.ismount):
+def _unescape_proc_path(value):
+    """Decode /proc/mounts and mountinfo octal escapes (space, tab, newline, backslash)."""
+    return (value.replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\"))
+
+
+def _proc_mount_points(text):
+    """Parse /proc/self/mountinfo or /proc/mounts into a set of mount-point paths."""
+    points = set()
+    if not text:
+        return points
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        raw = None
+        if parts[0].isdigit() and len(parts) >= 5 and " - " in line:
+            raw = parts[4]
+        elif len(parts) >= 2 and not parts[0].isdigit():
+            raw = parts[1]
+        if not raw:
+            continue
+        mp = _unescape_proc_path(raw)
+        points.add(mp)
+        points.add(os.path.normpath(mp))
+    return points
+
+
+def _read_proc_mounts():
+    for proc_path in ("/proc/self/mountinfo", "/proc/mounts"):
+        try:
+            with open(proc_path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            continue
+    return ""
+
+
+def _mount_point_candidates(mp):
+    """Normalized variants of a configured mount_point (trailing slash, symlink)."""
+    cands = []
+    for c in (mp, os.path.normpath(mp), mp.rstrip("/") or "/"):
+        if c and c not in cands:
+            cands.append(c)
+    try:
+        real = os.path.realpath(mp)
+    except OSError:
+        real = None
+    if real and real not in cands:
+        cands.append(real)
+    return cands
+
+
+def is_share_mounted(mount_cfg, ismount=os.path.ismount, proc_mounts=None):
+    """True if mount_cfg's mount_point is currently a mount.
+
+    Tries os.path.ismount (or an injected checker) on the raw path, a
+    normalized path, and the real path (so a trailing slash or a symlink
+    mount point still counts). When that fails and either proc_mounts is
+    supplied or the real os.path.ismount is in use, also checks
+    /proc/self/mountinfo or /proc/mounts — useful for bind/autofs/CIFS
+    quirks where ismount() is false but the kernel still lists the mount.
+    Injected ismount doubles used by tests skip the /proc fallback unless
+    proc_mounts is passed explicitly.
+    """
     mp = (mount_cfg or {}).get("mount_point")
     if not mp:
         return False
-    try:
-        return bool(ismount(mp))
-    except OSError:
-        return False
+    candidates = _mount_point_candidates(mp)
+    for c in candidates:
+        try:
+            if ismount(c):
+                return True
+        except OSError:
+            continue
+    text = proc_mounts
+    if text is None:
+        if ismount is not os.path.ismount:
+            return False
+        text = _read_proc_mounts()
+    points = _proc_mount_points(text)
+    for c in candidates:
+        if c in points or os.path.normpath(c) in points:
+            return True
+    return False
 
 
 def mount_option_string(mount_cfg):

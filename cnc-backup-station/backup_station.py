@@ -625,6 +625,7 @@ class BackupApp:
         self.net_dialog = {"mode": None, "info": None}
         self.picker_roots_view = False
         self.picker_root_items = []
+        self.picker_list_error = None
         self.settings = cfg["settings"]
         self.machines = cfg["machines"]
         self.rotator = rotator
@@ -864,6 +865,7 @@ class BackupApp:
                                       selectforeground=TEXT)
         self.picker_list.pack(side="top", fill="both", expand=True, padx=6, pady=4)
         self.picker_list.bind("<Double-Button-1>", lambda e: self._picker_open())
+        self.picker_list.bind("<ButtonRelease-1>", self._picker_on_tap)
 
         self.nf_frame = tk.Frame(self.picker_frame, bg=SLATE_DARK)
         tk.Label(self.nf_frame, text="New folder name", bg=SLATE_DARK, fg="white",
@@ -936,8 +938,11 @@ class BackupApp:
         m = self.picker_machine
         name = m["name"] if m else ""
         self.picker_title.config(text=status or name)
+        if status is None and self.picker_list_error:
+            status = self.picker_list_error
+            self.picker_title.config(text=status or name)
         if self.picker_roots_view:
-            self.picker_path.config(text="Pick a share, then Open")
+            self.picker_path.config(text="Tap a share to open")
             return
         if self.picker_mode == "dest" and not self.picker_server_ok:
             self.picker_path.config(text="Server not mounted — tap Mount first")
@@ -949,6 +954,7 @@ class BackupApp:
 
     def _picker_refresh_list(self):
         self.picker_list.delete(0, "end")
+        self.picker_list_error = None
         if self.picker_roots_view:
             for label, _path in self.picker_root_items:
                 self.picker_list.insert("end", label)
@@ -960,7 +966,11 @@ class BackupApp:
         if self.picker_mode == "dest":
             stop_at = engines.root_for(self.picker_cwd, self._dest_roots())
         if self.picker_cwd:
-            for row in engines.list_picker_entries(self.picker_cwd, stop_at=stop_at):
+            rows, err = engines.list_picker_dir(self.picker_cwd, stop_at=stop_at)
+            if err:
+                self.picker_list_error = err
+                self.picker_list.insert("end", err)
+            for row in rows:
                 self.picker_list.insert("end", row)
 
     def _refresh_queued(self):
@@ -1010,34 +1020,82 @@ class BackupApp:
     def _picker_scroll_down(self):
         self.picker_list.yview_scroll(4, "units")
 
+    def _share_ismount(self):
+        return getattr(self, "_ismount_fn", None)
+
     def _share_points(self):
-        return [mp for _n, mp in engines.mounted_share_roots(self.cfg, self.saved_mounts)]
+        kw = {}
+        ismount = self._share_ismount()
+        if ismount is not None:
+            kw["ismount"] = ismount
+        return [mp for _n, mp in engines.mounted_share_roots(self.cfg, self.saved_mounts, **kw)]
 
     def _dest_roots(self):
-        return engines.dest_allowed_roots(self.settings, self.cfg, self.saved_mounts)
+        kw = {}
+        ismount = self._share_ismount()
+        if ismount is not None:
+            kw["ismount"] = ismount
+        return engines.dest_allowed_roots(self.settings, self.cfg, self.saved_mounts, **kw)
 
     def _picker_show_roots(self):
         """Quick-jump list: USB volumes / server share plus every mounted network share."""
         if not self.picker_machine:
             return
-        items = engines.picker_roots(self.picker_mode, self.settings, self.cfg, self.saved_mounts)
+        ismount = self._share_ismount()
+        kw = {"ismount": ismount} if ismount is not None else {}
+        items = engines.picker_roots(self.picker_mode, self.settings, self.cfg,
+                                     self.saved_mounts, **kw)
         if not items:
-            self._picker_update_header("No shares mounted \u2014 tap Network")
+            self._picker_update_header("No shares mounted — tap Network")
             return
         self.picker_root_items = items
         self.picker_roots_view = True
         self._picker_refresh_list()
         self._picker_update_header("Shares")
+        # A single mounted share (and no other roots) opens immediately so the
+        # 3.5" panel does not require an extra tap. Multiple roots stay listed.
+        if len(items) == 1:
+            self._picker_enter_path(items[0][1])
+
+    def _picker_enter_path(self, path):
+        """Leave the Shares list and browse directories at path."""
+        self.picker_cwd = os.path.normpath(path)
+        self.picker_roots_view = False
+        self.picker_server_ok = True
+        self._picker_refresh_list()
+        self._picker_update_header()
 
     def _picker_open_root(self):
         sel = self.picker_list.curselection()
         if not sel or sel[0] >= len(self.picker_root_items):
             return
-        self.picker_cwd = self.picker_root_items[sel[0]][1]
-        self.picker_roots_view = False
-        self.picker_server_ok = True
-        self._picker_refresh_list()
-        self._picker_update_header()
+        self._picker_enter_path(self.picker_root_items[sel[0]][1])
+
+    def _picker_on_tap(self, event=None):
+        """Single-tap opens a share in Shares view, or a folder / '..' once inside."""
+        if event is not None:
+            try:
+                index = self.picker_list.nearest(event.y)
+                bbox = self.picker_list.bbox(index)
+            except Exception:  # noqa: BLE001  tk might raise TclError
+                return
+            if bbox is None:
+                return
+            _x, y, _w, h = bbox
+            if event.y < y or event.y > y + h:
+                return
+            try:
+                self.picker_list.selection_clear(0, "end")
+                self.picker_list.selection_set(index)
+                self.picker_list.activate(index)
+            except Exception:  # noqa: BLE001
+                return
+        if self.picker_roots_view:
+            self._picker_open_root()
+            return
+        item = self._picker_highlighted()
+        if item == ".." or (item and item.endswith("/")):
+            self._picker_open()
 
     def _picker_open(self):
         if self.picker_roots_view:
@@ -1771,6 +1829,11 @@ class BackupApp:
         if ok:
             self._hide_net_error_banner()
             self._net_set_status("Mounted: %s" % name)
+            # If a machine's folder picker is already open, jump straight into
+            # the new share so its subdirectories appear without tapping Back
+            # then Shares. A Network open from the top-level Net button
+            # (picker_machine is None) stays on the Network screen.
+            self._picker_open_mounted_share(entry)
         else:
             detail = (msg or "mount failed").strip()
             shown = detail if detail.lower().startswith("mount failed") else (
@@ -1779,6 +1842,24 @@ class BackupApp:
             self._show_net_error_banner(shown)
         self.restyle_tiles()
         self.draw_mount()
+
+    def _picker_open_mounted_share(self, entry):
+        """Close Browse Network and browse entry's mount point when the picker is open."""
+        if getattr(self, "picker_machine", None) is None:
+            return
+        mp = (entry or {}).get("mount_point")
+        if not mp:
+            return
+        self._net_dialog_close()
+        try:
+            self.net_frame.place_forget()
+        except Exception:  # noqa: BLE001  widget may be a test stub
+            pass
+        self._picker_enter_path(mp)
+        try:
+            self.update_info()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _net_remove(self):
         row = self._net_selected()
