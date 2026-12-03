@@ -64,11 +64,50 @@ def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
     return canvas.create_polygon(pts, **kw)
 
 
+class RoundButton(tk.Canvas):
+    """Touch button drawn as a 12 px rounded rectangle (Ram-Gear style)."""
+
+    def __init__(self, parent, text, command, bg=SLATE, fg="white", font_size=10,
+                 width=40, height=40, parent_bg=MINT):
+        tk.Canvas.__init__(self, parent, bg=parent_bg, highlightthickness=0, bd=0,
+                           width=width, height=height, cursor="hand2")
+        self._text, self._fill, self._fg, self._fs = text, bg, fg, font_size
+        self._command = command
+        self.bind("<Button-1>", lambda e: self._command())
+        self.bind("<Configure>", lambda e: self._draw())
+        self._draw()
+
+    def set(self, text=None, bg=None):
+        if text is not None:
+            self._text = text
+        if bg is not None:
+            self._fill = bg
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w = max(int(self.winfo_width()), 10)
+        h = max(int(self.winfo_height()), 10)
+        draw_rounded_rect(self, 1, 1, w - 2, h - 2, CORNER_R, fill=self._fill, outline=self._fill)
+        self.create_text(w // 2, h // 2, text=self._text, fill=self._fg,
+                         font=(FONT, self._fs, "bold"), width=max(w - 6, 10))
+
+
 class BackupApp:
-    def __init__(self, root, cfg, rotator=None, windowed=False, config_path=None):
+    def __init__(self, root, cfg, rotator=None, windowed=False, config_path=None,
+                 mounts_path=None):
         self.root = root
         self.cfg = cfg
         self.config_path = config_path or engines.DEFAULT_CONFIG
+        self.mounts_path = mounts_path or os.path.join(
+            os.path.dirname(os.path.abspath(self.config_path)), "mounts.json")
+        self.saved_mounts = engines.load_mounts(self.mounts_path)
+        self.net_found = []           # discovered shares from the last scan
+        self.net_rows = []            # [("saved"|"found", dict)] parallel to net_list
+        self.net_busy = False
+        self.net_dialog = {"mode": None, "info": None}
+        self.picker_roots_view = False
+        self.picker_root_items = []
         self.settings = cfg["settings"]
         self.machines = cfg["machines"]
         self.rotator = rotator
@@ -105,6 +144,7 @@ class BackupApp:
         self._build_tiles()
         self._build_log_view()
         self._build_picker()
+        self._build_net()
         self._start_status_thread()
         self.draw_execute()
         self.update_info()
@@ -116,10 +156,13 @@ class BackupApp:
         h.pack(side="top", fill="x")
         h.pack_propagate(False)
         tk.Label(h, text="RAM-GEAR BACKUP", bg=SLATE_DARK, fg="white",
-                 font=(FONT, 12, "bold")).pack(side="left", padx=8)
+                 font=(FONT, 11, "bold")).pack(side="left", padx=6)
         tk.Button(h, text="Exit", command=self.quit_app, bg=SLATE, fg="white",
                   activebackground=TEAL, activeforeground="white", bd=0,
-                  font=(FONT, 10, "bold"), padx=10).pack(side="right", fill="y", padx=2, pady=2)
+                  font=(FONT, 10, "bold"), padx=8).pack(side="right", fill="y", padx=2, pady=2)
+        self.net_btn = RoundButton(h, "Net", self.show_net, bg=TEAL, font_size=10,
+                                   width=40, height=28, parent_bg=SLATE_DARK)
+        self.net_btn.pack(side="right", padx=2, pady=3)
         self.server_lbl = tk.Label(h, text="\u25cf Offline", bg=SLATE_DARK, fg="#E86A6A",
                                    font=(FONT, 10, "bold"))
         self.server_lbl.pack(side="right", padx=6)
@@ -241,11 +284,17 @@ class BackupApp:
         tabbar = tk.Frame(top, bg=SLATE_DARK)
         tabbar.pack(side="right", padx=4, pady=4)
         self.tab_source = tk.Button(tabbar, text="Source", command=lambda: self._picker_set_mode("source"),
-                                    bd=0, font=(FONT, 9, "bold"), padx=8, pady=2)
-        self.tab_source.pack(side="left", padx=2)
+                                    bd=0, font=(FONT, 8, "bold"), padx=6, pady=2)
+        self.tab_source.pack(side="left", padx=1)
         self.tab_dest = tk.Button(tabbar, text="Dest", command=lambda: self._picker_set_mode("dest"),
-                                  bd=0, font=(FONT, 9, "bold"), padx=8, pady=2)
-        self.tab_dest.pack(side="left", padx=2)
+                                  bd=0, font=(FONT, 8, "bold"), padx=6, pady=2)
+        self.tab_dest.pack(side="left", padx=1)
+        tk.Button(tabbar, text="Shares", command=self._picker_show_roots, bg=SLATE, fg="white",
+                  activebackground=TEAL_SEL, activeforeground="white", bd=0,
+                  font=(FONT, 8, "bold"), padx=6, pady=2).pack(side="left", padx=1)
+        tk.Button(tabbar, text="Network", command=self.show_net, bg=SLATE, fg="white",
+                  activebackground=TEAL_SEL, activeforeground="white", bd=0,
+                  font=(FONT, 8, "bold"), padx=6, pady=2).pack(side="left", padx=1)
         self.picker_title = tk.Label(top, text="", bg=SLATE_DARK, fg="white",
                                      font=(FONT, 10, "bold"), anchor="w")
         self.picker_title.pack(side="top", fill="x", padx=8, pady=(2, 0))
@@ -338,6 +387,7 @@ class BackupApp:
             # Serial machines have no source folders — stay in Dest.
             mode = "dest"
         self.picker_mode = mode
+        self.picker_roots_view = False
         src_bg, dest_bg = (TEAL, SLATE) if mode == "source" else (SLATE, TEAL)
         self.tab_source.config(bg=src_bg, fg="white",
                                activebackground=TEAL_SEL, activeforeground="white",
@@ -351,7 +401,7 @@ class BackupApp:
             self.picker_cwd = engines.picker_start_dir(m, self.settings)
             self.picker_server_ok = True
         else:
-            start = engines.dest_start_dir(m, self.settings)
+            start = engines.dest_start_dir(m, self.settings, extra_roots=self._share_points())
             self.picker_server_ok = start is not None
             self.picker_cwd = start or (self.settings.get("server_mount") or "/")
         self._picker_refresh_list()
@@ -362,6 +412,9 @@ class BackupApp:
         m = self.picker_machine
         name = m["name"] if m else ""
         self.picker_title.config(text=status or name)
+        if self.picker_roots_view:
+            self.picker_path.config(text="Pick a share, then Open")
+            return
         if self.picker_mode == "dest" and not self.picker_server_ok:
             self.picker_path.config(text="Server not mounted — tap Mount first")
             return
@@ -372,12 +425,16 @@ class BackupApp:
 
     def _picker_refresh_list(self):
         self.picker_list.delete(0, "end")
+        if self.picker_roots_view:
+            for label, _path in self.picker_root_items:
+                self.picker_list.insert("end", label)
+            return
         if self.picker_mode == "dest" and not self.picker_server_ok:
             self.picker_list.insert("end", "Server not mounted — tap Mount first")
             return
         stop_at = None
         if self.picker_mode == "dest":
-            stop_at = self.settings.get("server_mount")
+            stop_at = engines.root_for(self.picker_cwd, self._dest_roots())
         if self.picker_cwd:
             for row in engines.list_picker_entries(self.picker_cwd, stop_at=stop_at):
                 self.picker_list.insert("end", row)
@@ -429,7 +486,39 @@ class BackupApp:
     def _picker_scroll_down(self):
         self.picker_list.yview_scroll(4, "units")
 
+    def _share_points(self):
+        return [mp for _n, mp in engines.mounted_share_roots(self.cfg, self.saved_mounts)]
+
+    def _dest_roots(self):
+        return engines.dest_allowed_roots(self.settings, self.cfg, self.saved_mounts)
+
+    def _picker_show_roots(self):
+        """Quick-jump list: USB volumes / server share plus every mounted network share."""
+        if not self.picker_machine:
+            return
+        items = engines.picker_roots(self.picker_mode, self.settings, self.cfg, self.saved_mounts)
+        if not items:
+            self._picker_update_header("No shares mounted \u2014 tap Network")
+            return
+        self.picker_root_items = items
+        self.picker_roots_view = True
+        self._picker_refresh_list()
+        self._picker_update_header("Shares")
+
+    def _picker_open_root(self):
+        sel = self.picker_list.curselection()
+        if not sel or sel[0] >= len(self.picker_root_items):
+            return
+        self.picker_cwd = self.picker_root_items[sel[0]][1]
+        self.picker_roots_view = False
+        self.picker_server_ok = True
+        self._picker_refresh_list()
+        self._picker_update_header()
+
     def _picker_open(self):
+        if self.picker_roots_view:
+            self._picker_open_root()
+            return
         if self.picker_mode == "dest" and not self.picker_server_ok:
             return
         item = self._picker_highlighted()
@@ -439,8 +528,7 @@ class BackupApp:
             parent = os.path.dirname(self.picker_cwd.rstrip(os.sep)) or "/"
             nxt = parent
             if self.picker_mode == "dest":
-                server = os.path.normpath(self.settings.get("server_mount") or "/")
-                if not engines._is_under(nxt, server):
+                if not engines.under_any(nxt, self._dest_roots()):
                     return
         else:
             nxt = os.path.join(self.picker_cwd, item.rstrip("/"))
@@ -451,6 +539,9 @@ class BackupApp:
         self._picker_update_header()
 
     def _picker_add(self):
+        if self.picker_roots_view:
+            self._picker_update_header("Open a share first")
+            return
         target = engines.picker_target(self.picker_cwd, self._picker_highlighted())
         if not os.path.isdir(target):
             self._picker_update_header("Not a folder")
@@ -472,6 +563,9 @@ class BackupApp:
             self._picker_update_header()
 
     def _picker_set_dest(self):
+        if self.picker_roots_view:
+            self._picker_update_header("Open a share first")
+            return
         if not self.picker_server_ok:
             self._picker_update_header("Server not mounted — tap Mount first")
             return
@@ -479,9 +573,10 @@ class BackupApp:
         if not os.path.isdir(target):
             self._picker_update_header("Not a folder")
             return
-        sub = engines.dest_subfolder_for(target, self.settings.get("server_mount"))
+        sub = engines.dest_subfolder_for(target, self.settings.get("server_mount"),
+                                         extra_roots=self._share_points())
         if sub is None:
-            self._picker_update_header("Must be under the server share")
+            self._picker_update_header("Must be under the server or a mounted share")
             return
         self.picker_dest = sub
         self._refresh_queued()
@@ -508,12 +603,14 @@ class BackupApp:
     def _picker_create_folder(self):
         name = self.nf_var.get()
         server = self.settings.get("server_mount")
-        ok, msg, path = engines.dest_create_folder(server, self.picker_cwd, name)
+        shares = self._share_points()
+        ok, msg, path = engines.dest_create_folder(server, self.picker_cwd, name,
+                                                   extra_roots=shares)
         if not ok:
             self._picker_update_header(msg)
             return
         self.picker_cwd = path
-        sub = engines.dest_subfolder_for(path, server)
+        sub = engines.dest_subfolder_for(path, server, extra_roots=shares)
         if sub is not None:
             self.picker_dest = sub
         self._hide_new_folder()
@@ -678,6 +775,10 @@ class BackupApp:
                         self.draw_mount()
                 elif kind == "mounted":
                     self._finish_mount(payload)
+                elif kind == "net_scan":
+                    self._finish_net_scan(*payload)
+                elif kind == "net_mounted":
+                    self._finish_net_mount(*payload)
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
@@ -718,15 +819,291 @@ class BackupApp:
         self.log_frame.place_forget()
         self.update_info()
 
+    # ---- browse network ---------------------------------------------------
+    def _build_net(self):
+        f = self.net_frame = tk.Frame(self.root, bg=MINT)
+        top = tk.Frame(f, bg=SLATE_DARK, height=36)
+        top.pack(side="top", fill="x")
+        top.pack_propagate(False)
+        tk.Label(top, text="BROWSE NETWORK", bg=SLATE_DARK, fg="white",
+                 font=(FONT, 11, "bold")).pack(side="left", padx=8)
+        RoundButton(top, "Back", self.hide_net, bg=SLATE, font_size=10, width=58, height=28,
+                    parent_bg=SLATE_DARK).pack(side="right", padx=4, pady=4)
+        self.net_status = tk.Label(top, text="", bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 8),
+                                   anchor="e")
+        self.net_status.pack(side="right", fill="x", expand=True, padx=4)
+
+        bar = tk.Frame(f, bg=MINT, height=52)
+        bar.pack(side="bottom", fill="x", padx=3, pady=4)
+        bar.pack_propagate(False)
+        for text, cmd, fill, size in (
+                ("\u25b2", lambda: self.net_list.yview_scroll(-4, "units"), SLATE, 12),
+                ("\u25bc", lambda: self.net_list.yview_scroll(4, "units"), SLATE, 12),
+                ("Scan", self._net_scan, TEAL, 10),
+                ("Mount", self._net_mount, TEAL, 10),
+                ("Manual", self._net_manual, SLATE, 9),
+                ("Remove", self._net_remove, SLATE, 9)):
+            RoundButton(bar, text, cmd, bg=fill, font_size=size, width=30, height=40).pack(
+                side="left", expand=True, fill="both", padx=2)
+
+        self.net_list = tk.Listbox(f, bg="white", fg=TEXT, bd=0, highlightthickness=0,
+                                   font=(FONT, 10), activestyle="none",
+                                   selectbackground=TEAL_HI, selectforeground=TEXT)
+        self.net_list.pack(side="top", fill="both", expand=True, padx=6, pady=4)
+        self.net_list.bind("<Double-Button-1>", lambda e: self._net_mount())
+        self._build_net_dialog()
+
+    def _build_net_dialog(self):
+        d = self.cred_frame = tk.Frame(self.net_frame, bg=SLATE_DARK)
+        self.cred_title = tk.Label(d, text="", bg=SLATE_DARK, fg="white",
+                                   font=(FONT, 10, "bold"), anchor="w")
+        self.cred_title.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 2))
+        d.columnconfigure(1, weight=1)
+        self.cred_share_var = tk.StringVar()
+        self.cred_name_var = tk.StringVar()
+        self.cred_user_var = tk.StringVar()
+        self.cred_pass_var = tk.StringVar()
+        self.cred_guest_var = tk.BooleanVar(value=True)
+        self.cred_rows = {}
+
+        def row(r, label, var, show=None):
+            lab = tk.Label(d, text=label, bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 9))
+            ent = tk.Entry(d, textvariable=var, font=(FONT, 11), bg="white", fg=TEXT,
+                           relief="flat", show=show)
+            lab.grid(row=r, column=0, sticky="w", padx=(8, 4), pady=2)
+            ent.grid(row=r, column=1, sticky="ew", padx=(0, 8), pady=2, ipady=2)
+            self.cred_rows[label] = (lab, ent, r)
+            return ent
+
+        self.cred_share_entry = row(1, "Share", self.cred_share_var)
+        self.cred_name_entry = row(2, "Share name", self.cred_name_var)
+        self.cred_guest_chk = tk.Checkbutton(
+            d, text="Guest (no login)", variable=self.cred_guest_var, command=self._cred_guest_toggle,
+            bg=SLATE_DARK, fg="white", selectcolor=SLATE, activebackground=SLATE_DARK,
+            activeforeground="white", font=(FONT, 10, "bold"), bd=0, highlightthickness=0)
+        self.cred_guest_chk.grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+        self.cred_user_entry = row(4, "Username", self.cred_user_var)
+        self.cred_pass_entry = row(5, "Password", self.cred_pass_var, show="*")
+        btns = tk.Frame(d, bg=SLATE_DARK)
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 6))
+        RoundButton(btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100, height=38,
+                    parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        RoundButton(btns, "Back", self._net_dialog_close, bg=SLATE, font_size=11, width=100,
+                    height=38, parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x",
+                                                          padx=(4, 0))
+
+    def _cred_guest_toggle(self):
+        state = "disabled" if self.cred_guest_var.get() else "normal"
+        self.cred_user_entry.config(state=state)
+        self.cred_pass_entry.config(state=state)
+
+    def _cred_show_row(self, label, visible):
+        lab, ent, r = self.cred_rows[label]
+        if visible:
+            lab.grid(row=r, column=0, sticky="w", padx=(8, 4), pady=2)
+            ent.grid(row=r, column=1, sticky="ew", padx=(0, 8), pady=2, ipady=2)
+        else:
+            lab.grid_remove()
+            ent.grid_remove()
+
+    def _net_open_dialog(self, mode, info=None):
+        """mode: "found" (share picked from scan), "host" (host only: ask share name),
+        "manual" (type any //ip/share or ip:/path)."""
+        self.net_dialog = {"mode": mode, "info": info}
+        for v in (self.cred_share_var, self.cred_name_var, self.cred_user_var, self.cred_pass_var):
+            v.set("")
+        self.cred_guest_var.set(True)
+        self._cred_guest_toggle()
+        self._cred_show_row("Share", mode == "manual")
+        self._cred_show_row("Share name", mode == "host")
+        if mode == "manual":
+            self.cred_title.config(text="Mount any share: //ip/share or ip:/path")
+        else:
+            self.cred_title.config(text="Mount  %s" % (info or {}).get("share", ""))
+        self.cred_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.cred_frame.lift()
+        first = self.cred_share_entry if mode == "manual" else (
+            self.cred_name_entry if mode == "host" else self.cred_user_entry)
+        first.focus_set()
+
+    def _net_dialog_close(self):
+        self.cred_frame.place_forget()
+
+    def _net_dialog_ok(self):
+        mode, info = self.net_dialog["mode"], self.net_dialog["info"]
+        if mode == "manual":
+            info = engines.parse_manual_share(self.cred_share_var.get())
+            if info is None:
+                self._net_set_status("Enter //ip/share or ip:/path")
+                return
+            if info.get("needs_auth"):
+                self._net_set_status("Add the share: //ip/ShareName")
+                return
+        guest = bool(self.cred_guest_var.get())
+        user = self.cred_user_var.get().strip()
+        if info.get("type") == "smb" and not guest and not user:
+            self._net_set_status("Enter a username or tick Guest")
+            return
+        try:
+            entry = engines.make_mount_entry(
+                info, share_name=self.cred_name_var.get(), username=user,
+                password=self.cred_pass_var.get(), guest=guest)
+        except (ValueError, OSError) as exc:
+            self._net_set_status(str(exc))
+            return
+        self._net_dialog_close()
+        self._net_start_mount(entry, is_new=True)
+
+    def show_net(self):
+        self.net_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.net_frame.lift()
+        self._net_dialog_close()
+        self._net_refresh_list()
+        self._net_set_status("%d saved" % len(self.saved_mounts))
+
+    def hide_net(self):
+        self.net_frame.place_forget()
+        if self.picker_machine is not None and self.picker_roots_view:
+            self._picker_show_roots()
+        self.update_info()
+
+    def _net_set_status(self, text):
+        self.net_status.config(text=text if len(text) <= 58 else text[:57] + "\u2026")
+
+    def _net_refresh_list(self):
+        self.net_rows = []
+        self.net_list.delete(0, "end")
+        saved_shares = set()
+        for e in self.saved_mounts:
+            saved_shares.add(e.get("share"))
+            mounted = engines.is_share_mounted(e)
+            self.net_rows.append(("saved", e))
+            self.net_list.insert("end", "%s  %s" % ("\u25cf Mounted" if mounted else "\u25cb Saved",
+                                                    e.get("name") or e.get("share")))
+        for info in self.net_found:
+            if info.get("share") in saved_shares:
+                continue
+            if info.get("type") == "nfs":
+                label = "[NFS] %s" % info["share"]
+            elif info.get("needs_auth"):
+                label = "[SMB Host] %s (login)" % info["share"]
+            else:
+                label = "[SMB] %s" % info["share"]
+            self.net_rows.append(("found", info))
+            self.net_list.insert("end", label)
+        if not self.net_rows:
+            self.net_list.insert("end", "Nothing saved yet \u2014 tap Scan or Manual")
+
+    def _net_selected(self):
+        sel = self.net_list.curselection()
+        if not sel or sel[0] >= len(self.net_rows):
+            return None
+        return self.net_rows[sel[0]]
+
+    def _net_scan(self):
+        if self.net_busy:
+            return
+        self.net_busy = True
+        self._net_set_status("Scanning\u2026")
+        threading.Thread(target=self._net_scan_work, daemon=True).start()
+
+    def _net_scan_work(self):
+        try:
+            shares, err = engines.scan_network_shares()
+        except Exception as exc:  # noqa: BLE001
+            shares, err = [], "Scan failed: %s" % exc
+        self.msg_q.put(("net_scan", (shares, err)))
+
+    def _finish_net_scan(self, shares, err):
+        self.net_busy = False
+        self.net_found = shares
+        self._net_refresh_list()
+        if err:
+            self._net_set_status(err)
+        elif shares:
+            self._net_set_status("Found %d share(s)" % len(shares))
+        else:
+            self._net_set_status("No shares found")
+
+    def _net_mount(self):
+        if self.net_busy:
+            return
+        row = self._net_selected()
+        if row is None:
+            self._net_set_status("Select a share first")
+            return
+        kind, item = row
+        if kind == "saved":
+            self._net_start_mount(item, is_new=False)
+        elif item.get("type") == "nfs":
+            try:
+                entry = engines.make_mount_entry(item)
+            except (ValueError, OSError) as exc:
+                self._net_set_status(str(exc))
+                return
+            self._net_start_mount(entry, is_new=True)
+        else:
+            self._net_open_dialog("host" if item.get("needs_auth") else "found", item)
+
+    def _net_manual(self):
+        if not self.net_busy:
+            self._net_open_dialog("manual")
+
+    def _net_start_mount(self, entry, is_new):
+        self.net_busy = True
+        self._net_set_status("Mounting\u2026")
+        threading.Thread(target=self._net_mount_work, args=(entry, is_new), daemon=True).start()
+
+    def _net_mount_work(self, entry, is_new):
+        try:
+            ok, msg = engines.mount_share(entry)
+        except Exception as exc:  # noqa: BLE001
+            ok, msg = False, str(exc)
+        self.msg_q.put(("net_mounted", (entry, ok, msg, is_new)))
+
+    def _finish_net_mount(self, entry, ok, msg, is_new):
+        self.net_busy = False
+        name = entry.get("name") or entry.get("share")
+        if ok and is_new:
+            self.saved_mounts = engines.add_mount(self.saved_mounts, entry)
+            try:
+                engines.save_mounts(self.mounts_path, self.saved_mounts)
+            except OSError as exc:
+                msg = "Mounted, but could not save: %s" % exc
+        self.mount_status[engines.mount_entry_id(entry)] = bool(ok)
+        self._net_refresh_list()
+        self._net_set_status(("Mounted: %s" % name) if ok else ("Failed: %s" % msg))
+        self.restyle_tiles()
+        self.draw_mount()
+
+    def _net_remove(self):
+        row = self._net_selected()
+        if row is None or row[0] != "saved":
+            self._net_set_status("Select a saved mount to remove")
+            return
+        entry = row[1]
+        self.saved_mounts, removed = engines.remove_mount(self.saved_mounts,
+                                                          engines.mount_entry_id(entry))
+        try:
+            engines.save_mounts(self.mounts_path, self.saved_mounts)
+        except OSError as exc:
+            self._net_set_status("Could not save: %s" % exc)
+            return
+        engines.remove_credentials_file(removed)
+        self.mount_status.pop(engines.mount_entry_id(entry), None)
+        self._net_refresh_list()
+        self._net_set_status("Removed %s" % (entry.get("name") or entry.get("share")))
+        self.draw_mount()
+
     # ---- status lights ----------------------------------------------------
     def _poll_mount_status(self):
         mounts = {}
-        for mid, _name, mc in engines.iter_mount_targets(self.cfg):
+        for mid, _name, mc in engines.iter_mount_targets(self.cfg, list(self.saved_mounts)):
             mounts[mid] = engines.is_share_mounted(mc)
         return mounts
 
     def _all_shares_mounted(self):
-        targets = list(engines.iter_mount_targets(self.cfg))
+        targets = list(engines.iter_mount_targets(self.cfg, self.saved_mounts))
         if not targets:
             return False
         for mid, _name, mc in targets:
@@ -779,8 +1156,8 @@ class BackupApp:
     def on_mount(self):
         if self.mounting or self.state == "running":
             return
-        if not list(engines.iter_mount_targets(self.cfg)):
-            self.update_info("No mounts configured in machines.json")
+        if not list(engines.iter_mount_targets(self.cfg, self.saved_mounts)):
+            self.update_info("No mounts configured \u2014 tap Net to add one")
             self.draw_mount()
             return
         self.mounting = True
@@ -790,7 +1167,7 @@ class BackupApp:
 
     def _mount_work(self):
         try:
-            results = engines.mount_all_shares(self.cfg)
+            results = engines.mount_all_shares(self.cfg, extra_mounts=list(self.saved_mounts))
         except Exception as exc:  # noqa: BLE001
             results = [{"id": "?", "name": "Mount", "mount_point": "",
                         "mounted": False, "ok": False, "message": str(exc)}]

@@ -5,9 +5,11 @@ can be unit tested headless. The tkinter UI lives in backup_station.py.
 """
 import atexit
 import datetime
+import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +21,9 @@ log = logging.getLogger("backup_station")
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = os.path.join(APP_DIR, "machines.json")
+DEFAULT_MOUNTS = os.path.join(APP_DIR, "mounts.json")
+DEFAULT_CREDS_DIR = os.path.join(os.path.expanduser("~"), ".cnc-backup-creds")
+NET_MOUNT_BASE = "/mnt/cnc-net"
 
 DEFAULT_SETTINGS = {
     "server_mount": "/mnt/cnc-backups",
@@ -276,48 +281,79 @@ def _is_under(path, root):
     return common == root
 
 
-def dest_start_dir(machine, settings, isdir=os.path.isdir):
-    """Starting folder for Dest mode, or None if server_mount is not accessible."""
-    server = settings.get("server_mount") or ""
-    if not server or not isdir(server):
-        return None
-    server = os.path.normpath(server)
-    sub = machine.get("server_subfolder") or ""
-    if sub:
-        candidate = os.path.normpath(os.path.join(server, sub))
-        if _is_under(candidate, server) and isdir(candidate):
-            return candidate
-    return server
+def under_any(path, roots):
+    """True if path is inside (or equal to) any of roots."""
+    return any(_is_under(path, r) for r in roots or [])
 
 
-def dest_subfolder_for(chosen, server_mount):
-    """Relative server_subfolder for a path under server_mount, or None if outside.
+def root_for(path, roots):
+    """Deepest root in roots that contains path, or None."""
+    best = None
+    for r in roots or []:
+        if _is_under(path, r):
+            rn = os.path.normpath(os.path.abspath(r))
+            if best is None or len(rn) > len(best):
+                best = rn
+    return best
 
-    The server mount root itself is stored as '.'.
+
+def dest_start_dir(machine, settings, isdir=os.path.isdir, extra_roots=None):
+    """Starting folder for Dest mode, or None if neither server_mount nor a
+    mounted network share holding the saved destination is accessible.
+
+    server_subfolder may be relative to server_mount or an absolute path inside
+    a mounted network share (os.path.join(server_mount, "/abs") == "/abs").
     """
-    if not chosen or not server_mount:
+    server = settings.get("server_mount") or ""
+    roots = [server] if server else []
+    roots += list(extra_roots or [])
+    sub = machine.get("server_subfolder") or ""
+    if sub and roots:
+        base = server or roots[0]
+        candidate = os.path.normpath(os.path.join(base, sub))
+        if under_any(candidate, roots) and isdir(candidate):
+            return candidate
+    if server and isdir(server):
+        return os.path.normpath(server)
+    return None
+
+
+def dest_subfolder_for(chosen, server_mount, extra_roots=None):
+    """server_subfolder value for a chosen destination folder.
+
+    Under server_mount: the relative path ('.' for the share root itself).
+    Under one of extra_roots (a mounted network share): the absolute path, which
+    os.path.join(server_mount, abs) resolves to unchanged. Otherwise None.
+    """
+    if not chosen:
         return None
     chosen = os.path.normpath(os.path.abspath(chosen))
-    server = os.path.normpath(os.path.abspath(server_mount))
-    if not _is_under(chosen, server):
-        return None
-    rel = os.path.relpath(chosen, server)
-    return "." if rel in (os.curdir, "") else rel
+    if server_mount:
+        server = os.path.normpath(os.path.abspath(server_mount))
+        if _is_under(chosen, server):
+            rel = os.path.relpath(chosen, server)
+            return "." if rel in (os.curdir, "") else rel
+    if under_any(chosen, extra_roots):
+        return chosen
+    return None
 
 
-def dest_create_folder(server_mount, parent, name, makedirs=os.makedirs):
-    """Create a new subfolder under server_mount. Returns (ok, message, path_or_None)."""
+def dest_create_folder(server_mount, parent, name, makedirs=os.makedirs, extra_roots=None):
+    """Create a new subfolder under server_mount (or a mounted share root).
+
+    Returns (ok, message, path_or_None).
+    """
     name = (name or "").strip().strip("/").replace("\\", "/")
     if not name or name in (".", "..") or "/" in name or os.sep in name:
         return False, "Invalid folder name", None
-    if not server_mount:
+    roots = ([server_mount] if server_mount else []) + list(extra_roots or [])
+    if not roots:
         return False, "Server not mounted", None
-    parent = os.path.normpath(os.path.abspath(parent or server_mount))
-    server = os.path.normpath(os.path.abspath(server_mount))
-    if not _is_under(parent, server):
+    parent = os.path.normpath(os.path.abspath(parent or roots[0]))
+    if not under_any(parent, roots):
         return False, "Not under server mount", None
     path = os.path.join(parent, name)
-    if not _is_under(path, server):
+    if not under_any(path, roots):
         return False, "Not under server mount", None
     try:
         makedirs(path, exist_ok=True)
@@ -420,21 +456,41 @@ def mount_share(mount_cfg, runner=subprocess.run, ismount=os.path.ismount, maked
     return False, err
 
 
-def iter_mount_targets(cfg):
-    """Yield (id, name, mount_cfg) for the server share and each machine.mount."""
+def mount_entry_id(entry):
+    return entry.get("id") or ("net-" + slugify(entry.get("mount_point") or entry.get("share") or ""))
+
+
+def iter_mount_targets(cfg, extra_mounts=None):
+    """Yield (id, name, mount_cfg) for the server share, each machine.mount, and
+    each saved entry from mounts.json (extra_mounts). Duplicate mount points are
+    only yielded once."""
+    seen = set()
     settings = (cfg or {}).get("settings") or {}
     smc = settings.get("server_mount_config")
     if smc:
+        seen.add(smc.get("mount_point"))
         yield ("server", "Server", smc)
     for m in (cfg or {}).get("machines") or []:
         if m.get("mount"):
+            seen.add(m["mount"].get("mount_point"))
             yield (m.get("id"), m.get("name") or m.get("id"), m["mount"])
+    for e in extra_mounts or []:
+        if not isinstance(e, dict) or not e.get("share") or not e.get("mount_point"):
+            continue
+        if e["mount_point"] in seen:
+            continue
+        seen.add(e["mount_point"])
+        yield (mount_entry_id(e), e.get("name") or e["share"], e)
 
 
-def mount_all_shares(cfg, runner=subprocess.run, ismount=os.path.ismount, makedirs=os.makedirs):
-    """Mount every configured share. Returns a list of per-target result dicts."""
+def mount_all_shares(cfg, extra_mounts=None, runner=subprocess.run, ismount=os.path.ismount,
+                     makedirs=os.makedirs):
+    """Mount every configured share (machines.json + saved mounts.json entries).
+
+    Returns a list of per-target result dicts.
+    """
     results = []
-    for mid, name, mc in iter_mount_targets(cfg):
+    for mid, name, mc in iter_mount_targets(cfg, extra_mounts):
         ok, msg = mount_share(mc, runner=runner, ismount=ismount, makedirs=makedirs)
         results.append({
             "id": mid,
@@ -459,6 +515,352 @@ def mount_summary(results):
     if bad:
         parts.append("Failed: " + "; ".join(bad))
     return " | ".join(parts)
+
+
+# --------------------------------------------------------------------------
+# mounts.json persistence, credentials files, picker roots
+# --------------------------------------------------------------------------
+def slugify(text):
+    s = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+    return s or "share"
+
+
+def load_mounts(path=DEFAULT_MOUNTS):
+    """Saved network mounts from mounts.json ([] if missing or unreadable)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = data.get("mounts", [])
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict) and e.get("share") and e.get("mount_point")]
+
+
+def save_mounts(path, mounts):
+    """Atomically write mounts.json (temp file + replace, indent=2)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(list(mounts), indent=2) + "\n")
+    os.replace(tmp, path)
+    return list(mounts)
+
+
+def add_mount(mounts, entry):
+    """Return mounts with entry added (replacing an entry with the same mount_point)."""
+    out = [e for e in mounts if e.get("mount_point") != entry.get("mount_point")]
+    out.append(entry)
+    return out
+
+
+def remove_mount(mounts, mount_id):
+    """Return (remaining_mounts, removed_entry_or_None) for the given id."""
+    keep, removed = [], None
+    for e in mounts:
+        if removed is None and mount_entry_id(e) == mount_id:
+            removed = e
+        else:
+            keep.append(e)
+    return keep, removed
+
+
+def write_smb_credentials(slug, username, password, creds_dir=DEFAULT_CREDS_DIR):
+    """Write username=/password= to <creds_dir>/<slug>.cred with mode 0600.
+
+    mounts.json stores only the returned path, never the password.
+    """
+    for val in (username, password):
+        if val is not None and ("\n" in str(val) or "\r" in str(val)):
+            raise ValueError("credentials must not contain line breaks")
+    slug = slugify(slug)
+    os.makedirs(creds_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(creds_dir, slug + ".cred")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("username=%s\npassword=%s\n" % (username or "", password or ""))
+    os.chmod(path, 0o600)
+    return path
+
+
+def remove_credentials_file(entry, creds_dir=DEFAULT_CREDS_DIR):
+    """Delete an entry's .cred file, but only if it lives in creds_dir."""
+    cred = (entry or {}).get("credentials")
+    if not cred or not cred.endswith(".cred"):
+        return False
+    if os.path.dirname(os.path.abspath(cred)) != os.path.abspath(creds_dir):
+        return False
+    try:
+        os.remove(cred)
+        return True
+    except OSError:
+        return False
+
+
+def parse_manual_share(text):
+    """Parse '//host/share', '//host', or 'host:/path' typed by hand.
+
+    Returns {"type","host","share","name"[, "needs_auth"]} or None if unparseable.
+    """
+    s = (text or "").strip().replace("\\", "/")
+    if not s:
+        return None
+    if s.startswith("//"):
+        parts = s[2:].split("/", 1)
+        host = parts[0].strip()
+        if not host:
+            return None
+        name = parts[1].strip("/") if len(parts) > 1 else ""
+        if name:
+            return {"type": "smb", "host": host, "share": "//%s/%s" % (host, name),
+                    "name": "%s/%s" % (host, name)}
+        return {"type": "smb", "host": host, "share": "//%s" % host, "name": "//%s" % host,
+                "needs_auth": True}
+    m = re.match(r"^([^:/\s]+):(/\S*)$", s)
+    if m:
+        host, path = m.group(1), m.group(2)
+        return {"type": "nfs", "host": host, "share": "%s:%s" % (host, path),
+                "name": "%s:%s" % (host, path)}
+    return None
+
+
+def make_mount_entry(info, share_name=None, username=None, password=None, guest=False,
+                     creds_dir=DEFAULT_CREDS_DIR, mount_base=NET_MOUNT_BASE, options=None,
+                     writer=write_smb_credentials, uid=None, gid=None):
+    """Build a mounts.json entry from a discovered/manual share.
+
+    Mount point is <mount_base>/<slug>. SMB logins are written to a 0600 .cred
+    file; the entry only keeps the path ("credentials") or "guest": true.
+    Host-only SMB infos ("needs_auth") need share_name.
+    """
+    share = info["share"]
+    typ = "nfs" if info.get("type") == "nfs" else "smb"
+    if typ == "smb" and (info.get("needs_auth") or share.rstrip("/").count("/") < 3):
+        name = (share_name or "").strip().strip("/")
+        if not name:
+            raise ValueError("Share name required")
+        share = "%s/%s" % (share.rstrip("/"), name)
+    slug = slugify(share)
+    entry = {
+        "id": "net-" + slug,
+        "name": share[2:] if share.startswith("//") else share,
+        "type": typ,
+        "share": share,
+        "mount_point": os.path.join(mount_base, slug),
+    }
+    if typ == "smb":
+        if username and not guest:
+            entry["credentials"] = writer(slug, username, password or "", creds_dir)
+        else:
+            entry["guest"] = True
+        if options is None:
+            uid = os.getuid() if uid is None else uid
+            gid = os.getgid() if gid is None else gid
+            options = "uid=%d,gid=%d" % (uid, gid)
+    if options:
+        entry["options"] = options
+    return entry
+
+
+def mounted_share_roots(cfg, extra_mounts=None, ismount=os.path.ismount):
+    """[(name, mount_point)] for every configured share that is mounted right now."""
+    out, seen = [], set()
+    for _mid, name, mc in iter_mount_targets(cfg, extra_mounts):
+        mp = mc.get("mount_point")
+        if mp and mp not in seen and is_share_mounted(mc, ismount=ismount):
+            seen.add(mp)
+            out.append((name, os.path.normpath(mp)))
+    return out
+
+
+def picker_roots(mode, settings, cfg, extra_mounts=None, volumes=None, ismount=os.path.ismount,
+                 isdir=os.path.isdir):
+    """Quick-jump roots for the picker's Shares button: [(label, path)].
+
+    Source: USB volumes + mounted network shares.
+    Dest:   the server share + mounted network shares.
+    """
+    roots, seen = [], set()
+
+    def add(label, path):
+        n = os.path.normpath(path)
+        if n not in seen:
+            seen.add(n)
+            roots.append((label, n))
+
+    if mode == "dest":
+        server = settings.get("server_mount")
+        if server and isdir(server):
+            add("Server  " + server, server)
+    else:
+        if volumes is None:
+            volumes = find_usb_volumes(settings.get("usb_media_root", "/media"))
+        for v in volumes:
+            add("USB  " + os.path.basename(v), v)
+    for name, mp in mounted_share_roots(cfg, extra_mounts, ismount=ismount):
+        add("\u25cf %s  %s" % (name, mp), mp)
+    return roots
+
+
+def dest_allowed_roots(settings, cfg, extra_mounts=None, ismount=os.path.ismount):
+    """Roots the Dest picker may browse: server_mount + mounted network shares."""
+    roots = []
+    server = settings.get("server_mount")
+    if server:
+        roots.append(os.path.normpath(server))
+    for _name, mp in mounted_share_roots(cfg, extra_mounts, ismount=ismount):
+        if mp not in roots:
+            roots.append(mp)
+    return roots
+
+
+# --------------------------------------------------------------------------
+# LAN discovery (nmap / smbclient / showmount) - all runners injectable
+# --------------------------------------------------------------------------
+DEFAULT_SUBNET = "192.168.1.0/24"
+_SKIP_IFACE = ("lo", "docker", "br-", "veth", "virbr", "tun", "tailscale", "zt")
+
+
+def _run_text(runner, cmd, timeout=30):
+    r = runner(cmd, capture_output=True, text=True, timeout=timeout)
+    return getattr(r, "returncode", 0), (getattr(r, "stdout", "") or ""), (getattr(r, "stderr", "") or "")
+
+
+def _clamp_subnet(iface):
+    """/24 around the host if the LAN is bigger than /24 (keeps nmap fast)."""
+    net = iface.network
+    if net.prefixlen < 24:
+        net = ipaddress.ip_network("%s/24" % iface.ip, strict=False)
+    return str(net)
+
+
+def detect_local_subnet(runner=subprocess.run):
+    """Active LAN IPv4 CIDR from `ip -4 route` / `ip -4 addr` (fallback 192.168.1.0/24)."""
+    try:
+        _rc, out, _err = _run_text(runner, ["ip", "-4", "route"], timeout=5)
+        for line in out.splitlines():
+            m = re.match(r"^(\d+\.\d+\.\d+\.\d+/\d+)\s+dev\s+(\S+)(.*)$", line.strip())
+            if not m or m.group(2).startswith(_SKIP_IFACE):
+                continue
+            net = ipaddress.ip_network(m.group(1), strict=False)
+            if net.is_loopback or net.is_link_local:
+                continue
+            src = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)", m.group(3))
+            if src:
+                return _clamp_subnet(ipaddress.ip_interface("%s/%d" % (src.group(1), net.prefixlen)))
+            return str(net if net.prefixlen >= 24 else ipaddress.ip_network(
+                "%s/24" % net.network_address, strict=False))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ip route failed: %s", exc)
+    try:
+        _rc, out, _err = _run_text(runner, ["ip", "-4", "addr"], timeout=5)
+        iface = None
+        for line in out.splitlines():
+            m = re.match(r"^\d+:\s+(\S+?)[:@]", line)
+            if m:
+                iface = m.group(1)
+                continue
+            m = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+/\d+)", line)
+            if m and iface and not iface.startswith(_SKIP_IFACE):
+                ifc = ipaddress.ip_interface(m.group(1))
+                if ifc.ip.is_loopback or ifc.ip.is_link_local:
+                    continue
+                return _clamp_subnet(ifc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ip addr failed: %s", exc)
+    return DEFAULT_SUBNET
+
+
+def parse_nmap_grepable(output):
+    """Hosts with 445/open (SMB) and 2049/open (NFS) from `nmap -oG -` output.
+
+    Returns {"smb": [hosts], "nfs": [hosts]} (input order, no duplicates).
+    """
+    smb, nfs = [], []
+    for line in (output or "").splitlines():
+        m = re.match(r"^Host:\s+(\S+)\s", line)
+        if not m or "Ports:" not in line:
+            continue
+        host = m.group(1)
+        ports = line.split("Ports:", 1)[1].split("\t")[0]
+        for item in ports.split(","):
+            item = item.strip()
+            if item.startswith("445/open/") and host not in smb:
+                smb.append(host)
+            elif item.startswith("2049/open/") and host not in nfs:
+                nfs.append(host)
+    return {"smb": smb, "nfs": nfs}
+
+
+def parse_smbclient_shares(host, output):
+    """Disk shares from `smbclient -L //<host> -N` (skips $ admin/IPC shares)."""
+    shares = []
+    for line in (output or "").splitlines():
+        m = re.match(r"^\s+(.+?)\s+Disk(?:\s|$)", line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        if not name or name.endswith("$"):
+            continue
+        shares.append({"type": "smb", "host": host, "share": "//%s/%s" % (host, name),
+                       "name": "%s/%s" % (host, name)})
+    return shares
+
+
+def parse_showmount_exports(host, output):
+    """NFS exports from `showmount -e <host>`."""
+    exports = []
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if not line.startswith("/"):
+            continue
+        path = line.split()[0]
+        exports.append({"type": "nfs", "host": host, "share": "%s:%s" % (host, path),
+                        "name": "%s:%s" % (host, path)})
+    return exports
+
+
+def scan_network_shares(subnet=None, runner=subprocess.run):
+    """Scan the LAN for SMB/NFS shares. Returns (shares, error_or_None).
+
+    nmap finds hosts with 445/2049 open; SMB hosts are listed with
+    `smbclient -L //host -N` (anonymous). A host whose anonymous listing fails or
+    is empty is still returned as {"share": "//host", "needs_auth": True} so it can
+    be mounted after entering credentials and a share name. NFS hosts use
+    `showmount -e`.
+    """
+    subnet = subnet or detect_local_subnet(runner)
+    try:
+        rc, out, err = _run_text(runner, ["nmap", "-p", "445,2049", "--open", "-oG", "-", subnet],
+                                 timeout=180)
+    except FileNotFoundError:
+        return [], "nmap not installed. Run: sudo apt install nmap"
+    except Exception as exc:  # noqa: BLE001
+        return [], "Scan failed: %s" % exc
+    if rc != 0 and not out:
+        return [], "Scan failed: %s" % (err.strip() or "nmap error")
+    hosts = parse_nmap_grepable(out)
+    results = []
+    for host in hosts["smb"]:
+        shares = []
+        try:
+            _rc, sout, serr = _run_text(runner, ["smbclient", "-L", "//%s" % host, "-N"], timeout=20)
+            shares = parse_smbclient_shares(host, sout + "\n" + serr)
+        except Exception:  # noqa: BLE001  smbclient missing / timeout -> host entry below
+            shares = []
+        if shares:
+            results.extend(shares)
+        else:
+            results.append({"type": "smb", "host": host, "share": "//%s" % host,
+                            "name": "//%s" % host, "needs_auth": True})
+    for host in hosts["nfs"]:
+        try:
+            _rc, nout, _nerr = _run_text(runner, ["showmount", "-e", host], timeout=20)
+            results.extend(parse_showmount_exports(host, nout))
+        except Exception:  # noqa: BLE001
+            pass
+    return results, None
 
 
 # --------------------------------------------------------------------------
@@ -578,6 +980,54 @@ def server_writable(settings):
     return True, "Server online"
 
 
+def dest_path(machine, settings):
+    """Backup destination parent: os.path.join(server_mount, server_subfolder).
+
+    An absolute server_subfolder (e.g. a folder on a mounted network share)
+    overrides server_mount, exactly as os.path.join does.
+    """
+    return os.path.join(settings["server_mount"], machine["server_subfolder"])
+
+
+def dest_writable(machine, settings, ismount=None):
+    """Check the destination is ready. Under server_mount: the normal server check.
+    Elsewhere (an absolute path on a mounted share): it must sit on a mounted
+    filesystem and its nearest existing folder must be writable.
+    Returns (ok, reason)."""
+    ismount = ismount or os.path.ismount
+    dest = os.path.normpath(dest_path(machine, settings))
+    if _is_under(dest, settings["server_mount"]):
+        return server_writable(settings)
+    probe = dest
+    while probe and not os.path.isdir(probe):
+        nxt = os.path.dirname(probe)
+        if nxt == probe:
+            break
+        probe = nxt
+    if not os.path.isdir(probe):
+        return False, "Destination %s does not exist" % dest
+    walk = probe
+    while True:
+        try:
+            if ismount(walk):
+                break
+        except OSError:
+            pass
+        nxt = os.path.dirname(walk)
+        if nxt == walk:
+            return False, "Destination %s is not on a mounted share" % dest
+        walk = nxt
+    if walk in ("/", ""):
+        return False, "Destination %s is not on a mounted share" % dest
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".bs_probe_", dir=probe)
+        os.close(fd)
+        os.remove(tmp)
+    except OSError as exc:
+        return False, "Cannot write to %s: %s" % (probe, exc)
+    return True, "Destination online"
+
+
 def check_usb_layout(machine, volume):
     """Missing required paths on a volume (empty list = layout matches).
 
@@ -655,7 +1105,7 @@ def preflight(machine, settings, serial_module=None):
             return False, "Cannot open %s: %s" % (port, exc), None
     else:
         return False, "Unknown transport %r" % transport, None
-    ok, reason = server_writable(settings)
+    ok, reason = dest_writable(machine, settings)
     if not ok:
         return False, reason, None
     return True, "", volume
