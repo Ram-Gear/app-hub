@@ -944,6 +944,40 @@ def format_dest_brief(machine, settings, extra_mounts=None):
     return dest
 
 
+def format_full_dest_label(machine, settings, saved_mounts=None):
+    """Full Dest: … label including host/share for the main-screen dest bar.
+
+    Under a saved network share: 'Dest: 192.168.1.9/HTDocs/art' or
+    'Dest: 192.168.1.9/HTDocs' at the share root. Under server_mount:
+    'Dest: Mazak-01'. Missing machine or empty server_subfolder:
+    'Dest: (not set)'. Leaves format_dest_label unchanged (share leaf only).
+    """
+    if not machine:
+        return "Dest: (not set)"
+    sub = machine.get("server_subfolder")
+    if sub is None or str(sub).strip() == "":
+        return "Dest: (not set)"
+    settings = settings or {}
+    server = settings.get("server_mount") or ""
+    dest = os.path.normpath(os.path.join(server, sub) if server else os.path.normpath(sub))
+    for entry in saved_mounts or []:
+        if not isinstance(entry, dict):
+            continue
+        mp = entry.get("mount_point")
+        if not mp:
+            continue
+        mp = os.path.normpath(mp)
+        if _is_under(dest, mp):
+            rel = os.path.relpath(dest, mp)
+            label = share_bar_label(entry)
+            if not label:
+                label = share_leaf_name(entry) or os.path.basename(mp) or dest
+            if rel in (os.curdir, ""):
+                return "Dest: %s" % label
+            return "Dest: %s/%s" % (label, rel.replace(os.sep, "/"))
+    return format_dest_label(machine, settings, saved_mounts)
+
+
 # --------------------------------------------------------------------------
 # LAN discovery (nmap / smbclient / showmount) - all runners injectable
 # --------------------------------------------------------------------------

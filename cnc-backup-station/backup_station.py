@@ -655,7 +655,7 @@ class BackupApp:
         apply_kiosk_window(root, windowed=windowed)
         root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self._build_header()
-        self._build_shares_bar()  # 20px strip under the header; tiles still get leftover space
+        self._build_shares_bar()  # 20px Dest: host/share/folder strip under the header
         self._build_bottom()      # packed before tiles so they never get squeezed out
         self._build_info()
         self._build_tiles()
@@ -699,53 +699,27 @@ class BackupApp:
         tk.Label(h, text="USB", bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 8)).pack(side="right")
 
     def _build_shares_bar(self):
-        """Slim always-visible strip: compact share dots on the left, Dest on the right."""
+        """Slim 20px strip under the header: selected machine Dest path only."""
         self.shares_bar = tk.Frame(self.root, bg=SLATE, height=20)
         self.shares_bar.pack(side="top", fill="x")
         self.shares_bar.pack_propagate(False)
-        # Pack Dest first (right) so the label is never clipped by share text.
         self.dest_bar_lbl = tk.Label(self.shares_bar, text="Dest: (not set)",
-                                     bg=SLATE, fg=MINT, font=(FONT, 8, "bold"),
-                                     anchor="e")
-        self.dest_bar_lbl.pack(side="right", padx=(6, 8))
-        self.shares_left = tk.Frame(self.shares_bar, bg=SLATE)
-        self.shares_left.pack(side="left", fill="both", expand=True)
-        self._shares_bar_segs = None
-        self._refresh_shares_bar()
+                                     bg=SLATE, fg=MUTED, font=(FONT, 8, "bold"),
+                                     anchor="w")
+        self.dest_bar_lbl.pack(side="left", fill="x", expand=True, padx=8)
+        self._refresh_dest_label()
 
     def _refresh_dest_label(self):
-        """Update the always-visible Dest: … label for the selected machine."""
+        """Update the always-visible Dest: host/share/folder label."""
         lbl = getattr(self, "dest_bar_lbl", None)
         if lbl is None:
             return
-        text = engines.format_dest_label(self.selected, self.settings, self.saved_mounts)
-        fg = MUTED if text.endswith("(not set)") else MINT
+        text = engines.format_full_dest_label(self.selected, self.settings, self.saved_mounts)
+        fg = MUTED if text.endswith("(not set)") else "#6FE39A"
         try:
             lbl.config(text=text, fg=fg)
         except Exception:  # noqa: BLE001  test stubs / destroyed widget
             pass
-
-    def _refresh_shares_bar(self):
-        bar = getattr(self, "shares_bar", None)
-        if bar is None:
-            return
-        segs = engines.format_shares_bar(self.saved_mounts, self.mount_status,
-                                         ismount=self._share_ismount())
-        left = getattr(self, "shares_left", bar)
-        if segs != getattr(self, "_shares_bar_segs", None):
-            self._shares_bar_segs = list(segs)
-            for w in list(left.winfo_children()):
-                w.destroy()
-            if not segs:
-                tk.Label(left, text="No network shares saved", bg=SLATE, fg=MUTED,
-                         font=(FONT, 8), anchor="w").pack(side="left", padx=8)
-            else:
-                for i, (text, mounted) in enumerate(segs):
-                    fg = "#6FE39A" if mounted else "#E86A6A"
-                    padx = (8, 0) if i == 0 else (12, 0)
-                    tk.Label(left, text=text, bg=SLATE, fg=fg, font=(FONT, 8, "bold"),
-                             anchor="w").pack(side="left", padx=padx)
-        self._refresh_dest_label()
 
     def _refresh_server_light(self):
         """Re-check Server online/offline now (default share or any mounted share)."""
@@ -758,10 +732,6 @@ class BackupApp:
             pass
         try:
             self.update_lights()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._refresh_shares_bar()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1369,9 +1339,7 @@ class BackupApp:
             return
         last = engines.last_ok_time(self.log_entries, m["id"]) or "never"
         tr = "USB file copy" if m["transport"] == "usb" else "RS-232 serial capture"
-        dest = engines.format_dest_label(m, self.settings, self.saved_mounts)
-        self.info_var.set("%s  |  %s\n%s  \u00b7  Last: %s" % (
-            m["name"], tr, dest, last))
+        self.info_var.set("%s  |  %s\nLast: %s" % (m["name"], tr, last))
 
     def draw_execute(self):
         c = self.exec_canvas
@@ -1472,7 +1440,6 @@ class BackupApp:
                         self.mount_status = mounts
                         self.restyle_tiles()
                         self.draw_mount()
-                        self._refresh_shares_bar()
                 elif kind == "mounted":
                     self._finish_mount(payload)
                 elif kind == "net_scan":
@@ -2080,7 +2047,6 @@ class BackupApp:
             pass
         self.update_info(engines.mount_summary(results))
         self.update_lights()
-        self._refresh_shares_bar()
         self.restyle_tiles()
         self.draw_mount()
         # If the dest picker is open, retry starting at server_mount now that it may be up.
