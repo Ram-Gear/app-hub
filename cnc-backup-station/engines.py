@@ -86,6 +86,134 @@ def load_config(path=DEFAULT_CONFIG):
     return cfg
 
 
+def config_for_disk(cfg, config_path):
+    """Copy of cfg suitable for writing back to machines.json.
+
+    load_config() resolves a relative log_file to an absolute path; this puts
+    it back to a basename when it still lives next to the config file so we
+    do not dirty the on-disk settings. Does not mutate cfg.
+    """
+    out = dict(cfg)
+    settings = dict(cfg["settings"])
+    lf = settings.get("log_file", "backup_log.json")
+    cfg_dir = os.path.dirname(os.path.abspath(config_path))
+    if os.path.isabs(lf) and os.path.dirname(lf) == cfg_dir:
+        settings["log_file"] = os.path.basename(lf)
+    out["settings"] = settings
+    out["machines"] = list(cfg["machines"])
+    return out
+
+
+def save_config(path, cfg):
+    """Atomically write machines.json (json.dumps(..., indent=2) + newline)."""
+    data = config_for_disk(cfg, path)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+    return data
+
+
+# --------------------------------------------------------------------------
+# Directory-picker helpers (pure, no tkinter)
+# --------------------------------------------------------------------------
+def tile_text(machine):
+    """Label for a machine tile (name + transport, or 'not set up')."""
+    if machine.get("configured"):
+        kind = "USB" if machine.get("transport") == "usb" else "RS-232"
+        return "%s\n%s" % (machine["name"], kind)
+    return "%s\nnot set up" % machine["name"]
+
+
+def picker_start_dir(machine, settings, volumes=None):
+    """Starting folder for the in-app directory picker.
+
+    Prefer an existing absolute first source_dirs entry; else a USB volume
+    (and <volume>/<first_source_dir> when that exists); else '/'.
+    """
+    if volumes is None:
+        volumes = find_usb_volumes(settings.get("usb_media_root", "/media"))
+    dirs = machine.get("source_dirs") or []
+    first = dirs[0] if dirs else None
+    if first and os.path.isabs(first) and os.path.isdir(first):
+        return os.path.normpath(first)
+    if volumes:
+        if first and not os.path.isabs(first):
+            for vol in volumes:
+                candidate = os.path.normpath(os.path.join(vol, first))
+                if os.path.isdir(candidate):
+                    return candidate
+        return os.path.normpath(volumes[0])
+    return "/"
+
+
+def store_path_for(abs_dir, volumes):
+    """Path to store in source_dirs for an absolute directory.
+
+    If abs_dir is inside a mounted USB volume, return the path relative to
+    that volume ('.' for the volume root). Otherwise return the absolute path.
+    """
+    abs_dir = os.path.normpath(os.path.abspath(abs_dir))
+    for vol in volumes or []:
+        vol_n = os.path.normpath(os.path.abspath(vol))
+        try:
+            common = os.path.commonpath([abs_dir, vol_n])
+        except ValueError:
+            continue
+        if common == vol_n:
+            rel = os.path.relpath(abs_dir, vol_n)
+            return "." if rel == os.curdir else rel
+    return abs_dir
+
+
+def picker_target(cwd, highlighted):
+    """Directory Add/Save should use: highlighted subfolder (not '..'), else cwd."""
+    cwd = os.path.normpath(cwd or "/")
+    if highlighted and highlighted not in ("..",):
+        return os.path.normpath(os.path.join(cwd, highlighted.rstrip("/")))
+    return cwd
+
+
+def list_picker_entries(cwd):
+    """Listbox rows: '..' (if not at /) plus sorted non-hidden subdirectories with a trailing /."""
+    cwd = os.path.normpath(cwd or "/")
+    names = []
+    try:
+        for name in sorted(os.listdir(cwd), key=lambda s: s.lower()):
+            if name.startswith("."):
+                continue
+            if os.path.isdir(os.path.join(cwd, name)):
+                names.append(name + "/")
+    except OSError:
+        pass
+    if cwd != os.sep and cwd != "/":
+        return [".."] + names
+    return names
+
+
+def queue_add(queue, entry):
+    """Append entry to the staging list if it is not already present. Mutates queue."""
+    if entry not in queue:
+        queue.append(entry)
+    return queue
+
+
+def apply_source_dirs(machine, entries):
+    """Set source_dirs and required_paths to entries and mark the machine configured."""
+    stored = list(entries)
+    machine["source_dirs"] = stored
+    machine["required_paths"] = list(stored)
+    machine["configured"] = True
+    return machine
+
+
+def commit_machine_sources(cfg, config_path, machine, entries):
+    """Apply source dirs on the machine dict (already in cfg) and save machines.json."""
+    apply_source_dirs(machine, entries)
+    save_config(config_path, cfg)
+    return machine
+
+
 # --------------------------------------------------------------------------
 # Results / progress
 # --------------------------------------------------------------------------
@@ -204,8 +332,13 @@ def server_writable(settings):
 
 
 def check_usb_layout(machine, volume):
-    """Missing required paths on a volume (empty list = layout matches)."""
-    return [p for p in machine["required_paths"] if not os.path.exists(os.path.join(volume, p))]
+    """Missing required paths on a volume (empty list = layout matches).
+
+    Absolute required_paths are ignored here; they are checked on their own
+    in preflight and do not participate in USB-volume matching.
+    """
+    return [p for p in machine["required_paths"]
+            if not os.path.isabs(p) and not os.path.exists(os.path.join(volume, p))]
 
 
 def import_serial():
@@ -229,25 +362,38 @@ def preflight(machine, settings, serial_module=None):
     if transport == "usb":
         if not machine.get("required_paths") or not machine.get("source_dirs"):
             return False, "%s has no required_paths/source_dirs set; refusing to copy." % name, None
-        volumes = find_usb_volumes(settings["usb_media_root"])
-        if not volumes:
-            return False, "No USB stick found under %s." % settings["usb_media_root"], None
-        missing_by_vol = {}
-        for v in volumes:
-            missing = check_usb_layout(machine, v)
-            missing += [d for d in machine["source_dirs"]
-                        if not os.path.isdir(os.path.join(v, d)) and d not in missing]
-            if not missing:
-                volume = v
-                break
-            missing_by_vol[v] = missing
-        if volume is None:
-            v, missing = next(iter(missing_by_vol.items()))
-            return (False,
-                    "WRONG MACHINE? USB '%s' has no %s. %s needs: %s" % (
-                        os.path.basename(v), ", ".join(missing), name,
-                        ", ".join(machine["required_paths"])),
-                    None)
+        req = list(machine["required_paths"])
+        src = list(machine["source_dirs"])
+        abs_req = [p for p in req if os.path.isabs(p)]
+        rel_req = [p for p in req if not os.path.isabs(p)]
+        abs_src = [p for p in src if os.path.isabs(p)]
+        rel_src = [p for p in src if not os.path.isabs(p)]
+        missing_abs = [p for p in abs_req if not os.path.exists(p)]
+        missing_abs += [d for d in abs_src if not os.path.isdir(d) and d not in missing_abs]
+        if missing_abs:
+            return False, "%s path not found: %s" % (name, ", ".join(missing_abs)), None
+        volume = None
+        if rel_req or rel_src:
+            volumes = find_usb_volumes(settings["usb_media_root"])
+            if not volumes:
+                return False, "No USB stick found under %s." % settings["usb_media_root"], None
+            missing_by_vol = {}
+            for v in volumes:
+                missing = check_usb_layout(machine, v)
+                missing += [d for d in rel_src
+                            if not os.path.isdir(os.path.join(v, d)) and d not in missing]
+                if not missing:
+                    volume = v
+                    break
+                missing_by_vol[v] = missing
+            if volume is None:
+                v, missing = next(iter(missing_by_vol.items()))
+                needed = rel_req or rel_src
+                return (False,
+                        "WRONG MACHINE? USB '%s' has no %s. %s needs: %s" % (
+                            os.path.basename(v), ", ".join(missing), name,
+                            ", ".join(needed)),
+                        None)
     elif transport == "serial":
         port = machine["serial_port"]
         if not os.path.exists(port):
@@ -271,17 +417,35 @@ def preflight(machine, settings, serial_module=None):
 # --------------------------------------------------------------------------
 # USB / file engine
 # --------------------------------------------------------------------------
+def _source_base(volume, source_dir):
+    """Absolute path of a source_dirs entry (USB-relative or already absolute)."""
+    if os.path.isabs(source_dir):
+        return source_dir
+    if volume is None:
+        raise ValueError("relative source_dir %r needs a USB volume" % source_dir)
+    return os.path.join(volume, source_dir)
+
+
+def _dest_rel(src_abs, source_dir, volume):
+    """Destination path relative to the timestamped backup folder."""
+    if os.path.isabs(source_dir):
+        parent = os.path.dirname(os.path.normpath(source_dir))
+        return os.path.relpath(src_abs, parent)
+    return os.path.relpath(src_abs, volume)
+
+
 def _list_files(volume, source_dirs):
     out = []  # (abs_src, rel_path, size)
     for d in source_dirs:
-        base = os.path.join(volume, d)
+        base = _source_base(volume, d)
         if os.path.isfile(base):
-            out.append((base, d, os.path.getsize(base)))
+            rel = os.path.basename(base) if os.path.isabs(d) else d
+            out.append((base, rel, os.path.getsize(base)))
             continue
         for root, _dirs, files in os.walk(base):
             for f in sorted(files):
                 p = os.path.join(root, f)
-                out.append((p, os.path.relpath(p, volume), os.path.getsize(p)))
+                out.append((p, _dest_rel(p, d, volume), os.path.getsize(p)))
     return out
 
 

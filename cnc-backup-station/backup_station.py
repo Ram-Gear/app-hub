@@ -6,6 +6,8 @@ Run:  python3 backup_station.py [--config machines.json] [--windowed]
 """
 import argparse
 import logging
+import math
+import os
 import queue
 import signal
 import sys
@@ -32,12 +34,41 @@ TEXT = "#1D2B33"
 
 W, H = 480, 320
 FONT = "DejaVu Sans"
+CORNER_R = 12           # rounded-corner radius (px) for tiles and Execute
+
+
+def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
+    """Draw a filled rounded rectangle as a polygon of quarter-circle corners."""
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    r = max(0.0, min(float(r), (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    if r <= 0.5:
+        return canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
+    steps = 8
+    pts = []
+
+    def corner(cx, cy, start_deg):
+        for i in range(steps + 1):
+            a = math.radians(start_deg + 90.0 * i / steps)
+            pts.extend((cx + r * math.cos(a), cy + r * math.sin(a)))
+
+    corner(x1 + r, y1 + r, 180)  # top-left
+    corner(x2 - r, y1 + r, 270)  # top-right
+    corner(x2 - r, y2 - r, 0)    # bottom-right
+    corner(x1 + r, y2 - r, 90)   # bottom-left
+    kw = dict(kwargs)
+    kw.setdefault("outline", kw.get("fill", ""))
+    kw.setdefault("width", 0)
+    return canvas.create_polygon(pts, **kw)
 
 
 class BackupApp:
-    def __init__(self, root, cfg, rotator=None, windowed=False):
+    def __init__(self, root, cfg, rotator=None, windowed=False, config_path=None):
         self.root = root
         self.cfg = cfg
+        self.config_path = config_path or engines.DEFAULT_CONFIG
         self.settings = cfg["settings"]
         self.machines = cfg["machines"]
         self.rotator = rotator
@@ -51,6 +82,9 @@ class BackupApp:
         self.log_entries = engines.read_log(self.settings["log_file"])
         self.tile_buttons = {}
         self._closing = False
+        self.picker_machine = None
+        self.picker_cwd = "/"
+        self.picker_queue = []
 
         root.title("RAM-GEAR BACKUP")
         root.configure(bg=MINT)
@@ -65,6 +99,7 @@ class BackupApp:
         self._build_info()
         self._build_tiles()
         self._build_log_view()
+        self._build_picker()
         self._start_status_thread()
         self.draw_execute()
         self.update_info()
@@ -110,7 +145,7 @@ class BackupApp:
     def _build_info(self):
         self.info_var = tk.StringVar()
         tk.Label(self.root, textvariable=self.info_var, bg=MINT, fg=TEXT, anchor="w",
-                 justify="left", font=(FONT, 9), height=2).pack(side="bottom", fill="x", padx=8)
+                 justify="left", font=(FONT, 9), height=2, wraplength=0).pack(side="bottom", fill="x", padx=8)
 
     def _build_tiles(self):
         grid = tk.Frame(self.root, bg=MINT)
@@ -120,29 +155,46 @@ class BackupApp:
         for r in range(2):
             grid.rowconfigure(r, weight=1, uniform="row")
         for i, m in enumerate(self.machines[:6]):
-            btn = tk.Button(grid, text=self._tile_text(m), command=lambda mm=m: self.select(mm),
-                            bd=0, relief="flat", wraplength=130, font=(FONT, 12, "bold"),
-                            highlightthickness=3, highlightbackground=MINT, highlightcolor=MINT)
-            btn.grid(row=i // 3, column=i % 3, sticky="nsew", padx=3, pady=3)
-            self.tile_buttons[m["id"]] = btn
+            cv = tk.Canvas(grid, bg=MINT, highlightthickness=0, bd=0, cursor="hand2")
+            cv.grid(row=i // 3, column=i % 3, sticky="nsew", padx=3, pady=3)
+            cv.bind("<Button-1>", lambda e, mm=m: self.select(mm))
+            cv.bind("<Configure>", lambda e, mid=m["id"]: self._draw_tile(mid))
+            self.tile_buttons[m["id"]] = cv
         self.restyle_tiles()
 
     def _tile_text(self, m):
-        if m.get("configured"):
-            return "%s\n%s" % (m["name"], "USB" if m["transport"] == "usb" else "RS-232")
-        return "%s\nnot set up" % m["name"]
+        return engines.tile_text(m)
 
     def restyle_tiles(self):
         for m in self.machines[:6]:
-            btn = self.tile_buttons[m["id"]]
-            sel = self.selected is m
-            if m.get("configured"):
-                bg, fg = (TEAL_SEL if sel else TEAL), "white"
-            else:
-                bg, fg = (TEAL_SEL if sel else MUTED), MUTED_TXT
-            btn.config(bg=bg, fg=fg, activebackground=TEAL_SEL, activeforeground="white",
-                       highlightbackground=TEAL_HI if sel else MINT,
-                       state="disabled" if self.state == "running" else "normal")
+            self._draw_tile(m["id"])
+
+    def _draw_tile(self, mid):
+        m = next(x for x in self.machines if x["id"] == mid)
+        cv = self.tile_buttons[mid]
+        cv.delete("all")
+        w = max(int(cv.winfo_width()), 10)
+        h = max(int(cv.winfo_height()), 10)
+        sel = self.selected is m
+        running = self.state == "running"
+        if m.get("configured"):
+            bg, fg = (TEAL_SEL if sel else TEAL), "white"
+        else:
+            bg, fg = (TEAL_SEL if sel else MUTED), MUTED_TXT
+        if running:
+            # Visual disabled state while a job is running (taps already ignored).
+            fg = MUTED_TXT if not m.get("configured") else "#D7E6EA"
+        inset = 3
+        if sel:
+            draw_rounded_rect(cv, 0, 0, w - 1, h - 1, CORNER_R + 1,
+                              fill=TEAL_HI, outline=TEAL_HI)
+            draw_rounded_rect(cv, inset, inset, w - 1 - inset, h - 1 - inset, CORNER_R,
+                              fill=bg, outline=bg)
+        else:
+            draw_rounded_rect(cv, inset, inset, w - 1 - inset, h - 1 - inset, CORNER_R,
+                              fill=bg, outline=bg)
+        cv.create_text(w // 2, h // 2, text=self._tile_text(m), fill=fg,
+                       font=(FONT, 12, "bold"), justify="center", width=max(w - 16, 40))
 
     def _build_log_view(self):
         self.log_frame = tk.Frame(self.root, bg=MINT)
@@ -163,6 +215,185 @@ class BackupApp:
                                    selectforeground=TEXT)
         self.log_list.pack(side="top", fill="both", expand=True, padx=6, pady=4)
 
+    # ---- directory picker -------------------------------------------------
+    def _build_picker(self):
+        self.picker_frame = tk.Frame(self.root, bg=MINT)
+        top = tk.Frame(self.picker_frame, bg=SLATE_DARK, height=36)
+        top.pack(side="top", fill="x")
+        top.pack_propagate(False)
+        self.picker_title = tk.Label(top, text="", bg=SLATE_DARK, fg="white",
+                                     font=(FONT, 10, "bold"), anchor="w")
+        self.picker_title.pack(side="top", fill="x", padx=8, pady=(2, 0))
+        self.picker_path = tk.Label(top, text="", bg=SLATE_DARK, fg=TEAL_HI,
+                                    font=(FONT, 8), anchor="w")
+        self.picker_path.pack(side="top", fill="x", padx=8)
+
+        bar = tk.Frame(self.picker_frame, bg=MINT)
+        bar.pack(side="bottom", fill="x", padx=3, pady=4)
+        buttons = (
+            ("\u25b2", self._picker_scroll_up, SLATE),
+            ("\u25bc", self._picker_scroll_down, SLATE),
+            ("Open", self._picker_open, SLATE),
+            ("Add Dir", self._picker_add, SLATE),
+            ("Save", self._picker_save, TEAL),
+            ("Cancel", self._picker_cancel, SLATE),
+        )
+        for text, cmd, bg in buttons:
+            tk.Button(bar, text=text, command=cmd, bg=bg, fg="white", bd=0,
+                      activebackground=TEAL_SEL, activeforeground="white",
+                      font=(FONT, 10, "bold"), height=2).pack(
+                          side="left", expand=True, fill="x", padx=2)
+
+        qwrap = tk.Frame(self.picker_frame, bg=MINT, height=58)
+        qwrap.pack(side="top", fill="x", padx=6, pady=(3, 0))
+        qwrap.pack_propagate(False)
+        tk.Label(qwrap, text="Queued dirs  (\u2715 to remove)", bg=MINT, fg=TEXT,
+                 font=(FONT, 8, "bold"), anchor="w").pack(side="top", fill="x")
+        self.pq_canvas = tk.Canvas(qwrap, bg="white", highlightthickness=0, height=42, bd=0)
+        self.pq_canvas.pack(side="top", fill="both", expand=True)
+        self.pq_inner = tk.Frame(self.pq_canvas, bg="white")
+        self.pq_win = self.pq_canvas.create_window((0, 0), window=self.pq_inner, anchor="nw")
+        self.pq_inner.bind("<Configure>", self._pq_sync_scroll)
+        self.pq_canvas.bind("<Configure>", self._pq_sync_width)
+        self.pq_canvas.bind("<Button-4>", lambda e: self.pq_canvas.yview_scroll(-1, "units"))
+        self.pq_canvas.bind("<Button-5>", lambda e: self.pq_canvas.yview_scroll(1, "units"))
+
+        self.picker_list = tk.Listbox(self.picker_frame, bg="white", fg=TEXT, bd=0,
+                                      highlightthickness=0, font=(FONT, 11),
+                                      activestyle="none", selectbackground=TEAL_HI,
+                                      selectforeground=TEXT)
+        self.picker_list.pack(side="top", fill="both", expand=True, padx=6, pady=4)
+        self.picker_list.bind("<Double-Button-1>", lambda e: self._picker_open())
+
+    def _pq_sync_scroll(self, _e=None):
+        self.pq_canvas.configure(scrollregion=self.pq_canvas.bbox("all") or (0, 0, 0, 0))
+
+    def _pq_sync_width(self, event):
+        self.pq_canvas.itemconfigure(self.pq_win, width=event.width)
+        self._pq_sync_scroll()
+
+    def open_picker(self, m):
+        self.picker_machine = m
+        self.picker_queue = list(m.get("source_dirs") or [])
+        self.picker_cwd = engines.picker_start_dir(m, self.settings)
+        self._picker_refresh_list()
+        self._refresh_queued()
+        self._picker_update_header()
+        self.picker_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.picker_frame.lift()
+
+    def close_picker(self):
+        self.picker_frame.place_forget()
+        self.picker_machine = None
+
+    def _picker_update_header(self, status=None):
+        m = self.picker_machine
+        name = m["name"] if m else ""
+        self.picker_title.config(text=status or name)
+        path = self.picker_cwd or "/"
+        if len(path) > 54:
+            path = "\u2026" + path[-53:]
+        self.picker_path.config(text=path)
+
+    def _picker_refresh_list(self):
+        self.picker_list.delete(0, "end")
+        for row in engines.list_picker_entries(self.picker_cwd):
+            self.picker_list.insert("end", row)
+
+    def _refresh_queued(self):
+        for w in self.pq_inner.winfo_children():
+            w.destroy()
+        if not self.picker_queue:
+            tk.Label(self.pq_inner, text="None yet \u2014 browse and tap Add Dir",
+                     bg="white", fg=MUTED, font=(FONT, 8), anchor="w").pack(
+                         side="top", fill="x", padx=6, pady=8)
+        else:
+            for i, entry in enumerate(self.picker_queue):
+                row = tk.Frame(self.pq_inner, bg="white")
+                row.pack(side="top", fill="x")
+                label = entry if len(entry) <= 48 else "\u2026" + entry[-47:]
+                tk.Label(row, text=label, bg="white", fg=TEXT, font=(FONT, 9),
+                         anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 2))
+                tk.Button(row, text="\u2715", command=lambda n=i: self._picker_remove(n),
+                          bg=TEAL, fg="white", bd=0, font=(FONT, 10, "bold"),
+                          activebackground=TEAL_SEL, activeforeground="white",
+                          padx=8).pack(side="right", pady=1, padx=2)
+        self.pq_inner.update_idletasks()
+        self._pq_sync_scroll()
+        self.pq_canvas.yview_moveto(0)
+
+    def _picker_highlighted(self):
+        sel = self.picker_list.curselection()
+        if not sel:
+            return None
+        return self.picker_list.get(sel[0])
+
+    def _picker_scroll_up(self):
+        self.picker_list.yview_scroll(-4, "units")
+
+    def _picker_scroll_down(self):
+        self.picker_list.yview_scroll(4, "units")
+
+    def _picker_open(self):
+        item = self._picker_highlighted()
+        if item is None:
+            return
+        if item == "..":
+            parent = os.path.dirname(self.picker_cwd.rstrip(os.sep)) or "/"
+            nxt = parent
+        else:
+            nxt = os.path.join(self.picker_cwd, item.rstrip("/"))
+        if not os.path.isdir(nxt):
+            return
+        self.picker_cwd = os.path.normpath(nxt)
+        self._picker_refresh_list()
+        self._picker_update_header()
+
+    def _picker_add(self):
+        target = engines.picker_target(self.picker_cwd, self._picker_highlighted())
+        if not os.path.isdir(target):
+            self._picker_update_header("Not a folder")
+            return
+        stored = engines.store_path_for(target, engines.find_usb_volumes(
+            self.settings["usb_media_root"]))
+        before = len(self.picker_queue)
+        engines.queue_add(self.picker_queue, stored)
+        self._refresh_queued()
+        if len(self.picker_queue) == before:
+            self._picker_update_header("Already queued")
+        else:
+            self._picker_update_header("Added  %s" % stored)
+
+    def _picker_remove(self, index):
+        if 0 <= index < len(self.picker_queue):
+            self.picker_queue.pop(index)
+            self._refresh_queued()
+            self._picker_update_header()
+
+    def _picker_save(self):
+        m = self.picker_machine
+        if not m:
+            return
+        if not self.picker_queue:
+            self._picker_update_header("Add at least one folder")
+            return
+        try:
+            engines.commit_machine_sources(self.cfg, self.config_path, m, self.picker_queue)
+        except OSError as exc:
+            self._picker_update_header("Save failed: %s" % exc)
+            return
+        mid = m["id"]
+        if mid in self.tile_buttons:
+            self._draw_tile(mid)
+        self.restyle_tiles()
+        self.close_picker()
+        self.update_info()
+        self.draw_execute()
+
+    def _picker_cancel(self):
+        self.close_picker()
+        self.update_info()
+
     # ---- state / drawing --------------------------------------------------
     def select(self, m):
         if self.state == "running":
@@ -174,6 +405,8 @@ class BackupApp:
         self.restyle_tiles()
         self.update_info()
         self.draw_execute()
+        if m.get("transport") == "usb":
+            self.open_picker(m)
 
     def update_info(self, override=None):
         if override is not None:
@@ -181,7 +414,7 @@ class BackupApp:
             return
         m = self.selected
         if not m:
-            self.info_var.set("Tap a machine tile, then Execute.\nMake sure the right USB stick is in.")
+            self.info_var.set("Tap a machine tile, then Execute. Make sure the right USB stick is in.")
             return
         last = engines.last_ok_time(self.log_entries, m["id"]) or "never"
         tr = "USB file copy" if m["transport"] == "usb" else "RS-232 serial capture"
@@ -192,35 +425,37 @@ class BackupApp:
         c.delete("all")
         w = max(c.winfo_width(), 10)
         h = max(c.winfo_height(), 10)
+        x1, y1, x2, y2 = 1, 1, w - 2, h - 2
+        r = CORNER_R
         sub = ""
         if self.state == "running":
             pct = self.progress.percent
             if pct is None:
-                fill_w = w if self.progress.phase == "receiving" else 0
+                fill_w = (x2 - x1) if self.progress.phase == "receiving" else 0
                 label = "Receiving" if fill_w else "Waiting for machine\u2026"
                 sub = self.progress.message
             else:
-                fill_w = int(w * pct / 100.0)
+                fill_w = int((x2 - x1) * pct / 100.0)
                 label = "%d%%" % pct
                 p = self.progress
                 sub = "%d/%d files  %s" % (p.files_done, p.files_total, human_bytes(p.bytes_done))
             if self.cancel_event.is_set():
                 label = "Stopping\u2026"
-            c.create_rectangle(0, 0, w, h, fill=RED_TRACK, outline="")
+            draw_rounded_rect(c, x1, y1, x2, y2, r, fill=RED_TRACK, outline=RED_TRACK)
             if fill_w:
-                c.create_rectangle(0, 0, fill_w, h, fill=RED, outline="")
-            fg = TEXT if fill_w < w * 0.5 else "white"
+                draw_rounded_rect(c, x1, y1, x1 + fill_w, y2, r, fill=RED, outline=RED)
+            fg = TEXT if fill_w < (x2 - x1) * 0.5 else "white"
         elif self.state == "done":
-            c.create_rectangle(0, 0, w, h, fill=GREEN, outline="")
+            draw_rounded_rect(c, x1, y1, x2, y2, r, fill=GREEN, outline=GREEN)
             label, fg = self.done_label, "white"
         elif self.state == "failed":
-            c.create_rectangle(0, 0, w, h, fill="#7A1F1F", outline="")
+            draw_rounded_rect(c, x1, y1, x2, y2, r, fill="#7A1F1F", outline="#7A1F1F")
             label, sub, fg = "FAILED", "see message above", "white"
         elif self.selected:
-            c.create_rectangle(0, 0, w, h, fill=RED, outline="")
+            draw_rounded_rect(c, x1, y1, x2, y2, r, fill=RED, outline=RED)
             label, fg = "EXECUTE", "white"
         else:
-            c.create_rectangle(0, 0, w, h, fill=GRAY, outline="")
+            draw_rounded_rect(c, x1, y1, x2, y2, r, fill=GRAY, outline=GRAY)
             label, fg = "EXECUTE", "white"
         if sub:
             c.create_text(w // 2, h // 2 - 9, text=label, fill=fg, font=(FONT, 14, "bold"))
@@ -370,7 +605,7 @@ def main(argv=None):
         rotator.register_atexit()
         rotator.launch()
     root = tk.Tk()
-    app = BackupApp(root, cfg, rotator, windowed=args.windowed)
+    app = BackupApp(root, cfg, rotator, windowed=args.windowed, config_path=args.config)
 
     def on_signal(_sig, _frm):
         # Restore the display straight away, then stop the Tk loop.
