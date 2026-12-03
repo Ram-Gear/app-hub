@@ -30,6 +30,8 @@ TEAL_HI = "#9FD3E1"
 MUTED = "#8FB0B9"       # unconfigured tiles
 MUTED_TXT = "#E3EEF0"
 RED = "#C93B3B"
+ERR_AMBER = "#FFB74D"   # error text readable on SLATE_DARK
+ERR_RED = "#FF6B6B"
 RED_TRACK = "#F0CFCF"
 GREEN = "#2E8B57"
 GRAY = "#B8C4C8"
@@ -563,6 +565,51 @@ class RoundButton(tk.Canvas):
                          font=(FONT, self._fs, "bold"), width=max(w - 6, 10))
 
 
+def bind_entry_dialog_keys(entry, on_submit, on_cancel):
+    """Bind Return/KP_Enter to submit and Escape to cancel on a dialog field."""
+    def submit(_e=None):
+        on_submit()
+        return "break"
+
+    def cancel(_e=None):
+        on_cancel()
+        return "break"
+
+    entry.bind("<Return>", submit)
+    entry.bind("<KP_Enter>", submit)
+    entry.bind("<Escape>", cancel)
+
+
+def widget_y_in(inner, widget):
+    """Y offset of widget (or a descendant) relative to inner."""
+    y = 0
+    w = widget
+    guard = 0
+    while w is not None and w is not inner and guard < 20:
+        y += int(w.winfo_y())
+        w = getattr(w, "master", None)
+        guard += 1
+    return y
+
+
+def scroll_widget_into_view(canvas, inner, widget, margin=4):
+    """Scroll *canvas* so *widget* (a child of *inner*) is in view."""
+    try:
+        canvas.update_idletasks()
+    except Exception:  # noqa: BLE001
+        pass
+    inner_h = max(int(inner.winfo_height()), 1)
+    view_h = max(int(canvas.winfo_height()), 1)
+    y1 = widget_y_in(inner, widget) - margin
+    y2 = widget_y_in(inner, widget) + max(int(widget.winfo_height()), 1) + margin
+    top = float(canvas.canvasy(0))
+    bottom = top + view_h
+    if y1 < top:
+        canvas.yview_moveto(max(0.0, float(y1) / inner_h))
+    elif y2 > bottom:
+        canvas.yview_moveto(max(0.0, float(y2 - view_h) / inner_h))
+
+
 class BackupApp:
     def __init__(self, root, cfg, rotator=None, windowed=False, config_path=None,
                  mounts_path=None):
@@ -825,6 +872,7 @@ class BackupApp:
         self.nf_entry = tk.Entry(self.nf_frame, textvariable=self.nf_var, font=(FONT, 12),
                                  bg="white", fg=TEXT, relief="flat")
         self.nf_entry.pack(side="top", fill="x", padx=8, pady=4, ipady=4)
+        bind_entry_dialog_keys(self.nf_entry, self._picker_create_folder, self._hide_new_folder)
         nfbar = tk.Frame(self.nf_frame, bg=SLATE_DARK)
         nfbar.pack(side="top", fill="x", padx=8, pady=(2, 8))
         tk.Button(nfbar, text="Create", command=self._picker_create_folder, bg=TEAL, fg="white",
@@ -1311,6 +1359,17 @@ class BackupApp:
         self.net_status = tk.Label(top, text="", bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 8),
                                    anchor="e")
         self.net_status.pack(side="right", fill="x", expand=True, padx=4)
+        # cred_frame covers this header while the login dialog is open, so mount
+        # failures are also shown on a wrapped dismissible banner below it.
+        self.net_top = top
+        self.net_err = tk.Frame(f, bg=SLATE_DARK)
+        self.net_err_label = tk.Label(
+            self.net_err, text="", bg=SLATE_DARK, fg=ERR_AMBER,
+            font=(FONT, 9, "bold"), wraplength=420, justify="left", anchor="w")
+        self.net_err_label.pack(side="left", fill="both", expand=True, padx=8, pady=4)
+        tk.Button(self.net_err, text="\u2715", command=self._hide_net_error_banner,
+                  bg=SLATE, fg="white", bd=0, font=(FONT, 11, "bold"),
+                  padx=8).pack(side="right", fill="y", padx=4, pady=4)
 
         bar = tk.Frame(f, bg=MINT, height=52)
         bar.pack(side="bottom", fill="x", padx=3, pady=4)
@@ -1334,10 +1393,54 @@ class BackupApp:
 
     def _build_net_dialog(self):
         d = self.cred_frame = tk.Frame(self.net_frame, bg=SLATE_DARK)
-        self.cred_title = tk.Label(d, text="", bg=SLATE_DARK, fg="white",
+        # Pinned above the keyboard: cred_frame covers header net_status, so
+        # validation errors must live inside the dialog itself.
+        self.cred_err = tk.Label(
+            d, text="", bg=SLATE_DARK, fg=ERR_RED, font=(FONT, 8, "bold"),
+            wraplength=440, justify="left", anchor="w")
+        self.cred_err.pack(side="top", fill="x", padx=8, pady=(3, 0))
+
+        body = tk.Frame(d, bg=SLATE_DARK)
+        body.pack(side="top", fill="both", expand=True)
+
+        rail = tk.Frame(body, bg=SLATE_DARK, width=36)
+        rail.pack(side="right", fill="y")
+        rail.pack_propagate(False)
+
+        self.cred_canvas = tk.Canvas(body, bg=SLATE_DARK, highlightthickness=0, bd=0)
+        self.cred_canvas.pack(side="left", fill="both", expand=True)
+        RoundButton(rail, "\u25b2", lambda: self.cred_canvas.yview_scroll(-3, "units"),
+                    bg=SLATE, font_size=10, width=32, height=36,
+                    parent_bg=SLATE_DARK).pack(side="top", pady=(2, 0))
+        RoundButton(rail, "\u25bc", lambda: self.cred_canvas.yview_scroll(3, "units"),
+                    bg=SLATE, font_size=10, width=32, height=36,
+                    parent_bg=SLATE_DARK).pack(side="bottom", pady=(0, 2))
+        try:
+            self.cred_scroll = tk.Scrollbar(
+                rail, orient="vertical", width=26, command=self.cred_canvas.yview,
+                bg=SLATE, troughcolor=SLATE_DARK, activebackground=TEAL,
+                highlightthickness=0, bd=0)
+        except tk.TclError:
+            self.cred_scroll = tk.Scrollbar(
+                rail, orient="vertical", width=26, command=self.cred_canvas.yview)
+        self.cred_scroll.pack(side="top", fill="y", expand=True, padx=5, pady=2)
+        self.cred_canvas.configure(yscrollcommand=self.cred_scroll.set)
+
+        inner = self.cred_inner = tk.Frame(self.cred_canvas, bg=SLATE_DARK)
+        self.cred_win = self.cred_canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", self._cred_sync_scroll)
+        self.cred_canvas.bind("<Configure>", self._cred_sync_width)
+        # Drag/wheel on canvas + labels only — never on Entry/Checkbutton/RoundButton
+        # so Mount/Back taps are not swallowed by the scroll bindings.
+        self._cred_bind_pointer_scroll(self.cred_canvas, drag=True)
+        self._cred_bind_pointer_scroll(inner, drag=True)
+        bind_entry_dialog_keys(inner, self._net_dialog_ok, self._net_dialog_close)
+
+        self.cred_title = tk.Label(inner, text="", bg=SLATE_DARK, fg="white",
                                    font=(FONT, 10, "bold"), anchor="w")
         self.cred_title.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 2))
-        d.columnconfigure(1, weight=1)
+        self._cred_bind_pointer_scroll(self.cred_title, drag=True)
+        inner.columnconfigure(1, weight=1)
         self.cred_share_var = tk.StringVar()
         self.cred_name_var = tk.StringVar()
         self.cred_user_var = tk.StringVar()
@@ -1346,30 +1449,124 @@ class BackupApp:
         self.cred_rows = {}
 
         def row(r, label, var, show=None):
-            lab = tk.Label(d, text=label, bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 9))
-            ent = tk.Entry(d, textvariable=var, font=(FONT, 11), bg="white", fg=TEXT,
+            lab = tk.Label(inner, text=label, bg=SLATE_DARK, fg=TEAL_HI, font=(FONT, 9))
+            ent = tk.Entry(inner, textvariable=var, font=(FONT, 11), bg="white", fg=TEXT,
                            relief="flat", show=show)
             lab.grid(row=r, column=0, sticky="w", padx=(8, 4), pady=2)
             ent.grid(row=r, column=1, sticky="ew", padx=(0, 8), pady=2, ipady=2)
+            bind_entry_dialog_keys(ent, self._net_dialog_ok, self._net_dialog_close)
+            ent.bind("<FocusIn>", lambda e, w=ent: self._cred_scroll_into_view(w))
+            self._cred_bind_pointer_scroll(lab, drag=True)
+            self._cred_bind_pointer_scroll(ent, drag=False)
+            try:
+                var.trace_add("write", lambda *_a: self._cred_clear_error())
+            except Exception:  # noqa: BLE001
+                pass
             self.cred_rows[label] = (lab, ent, r)
             return ent
 
         self.cred_share_entry = row(1, "Share", self.cred_share_var)
         self.cred_name_entry = row(2, "Share name", self.cred_name_var)
         self.cred_guest_chk = tk.Checkbutton(
-            d, text="Guest (no login)", variable=self.cred_guest_var, command=self._cred_guest_toggle,
-            bg=SLATE_DARK, fg="white", selectcolor=SLATE, activebackground=SLATE_DARK,
+            inner, text="Guest (no login)", variable=self.cred_guest_var,
+            command=self._on_cred_guest, bg=SLATE_DARK, fg="white",
+            selectcolor=SLATE, activebackground=SLATE_DARK,
             activeforeground="white", font=(FONT, 10, "bold"), bd=0, highlightthickness=0)
         self.cred_guest_chk.grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+        bind_entry_dialog_keys(self.cred_guest_chk, self._net_dialog_ok, self._net_dialog_close)
         self.cred_user_entry = row(4, "Username", self.cred_user_var)
         self.cred_pass_entry = row(5, "Password", self.cred_pass_var, show="*")
-        btns = tk.Frame(d, bg=SLATE_DARK)
+        btns = tk.Frame(inner, bg=SLATE_DARK)
         btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 4))
-        RoundButton(btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100, height=36,
-                    parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        RoundButton(btns, "Back", self._net_dialog_close, bg=SLATE, font_size=11, width=100,
-                    height=36, parent_bg=SLATE_DARK).pack(side="left", expand=True, fill="x",
-                                                          padx=(4, 0))
+        self.cred_mount_btn = RoundButton(
+            btns, "Mount", self._net_dialog_ok, bg=TEAL, font_size=11, width=100,
+            height=36, parent_bg=SLATE_DARK)
+        self.cred_mount_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.cred_back_btn = RoundButton(
+            btns, "Back", self._net_dialog_close, bg=SLATE, font_size=11, width=100,
+            height=36, parent_bg=SLATE_DARK)
+        self.cred_back_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+    def _cred_sync_scroll(self, _e=None):
+        self.cred_canvas.configure(scrollregion=self.cred_canvas.bbox("all") or (0, 0, 0, 0))
+
+    def _cred_sync_width(self, event):
+        self.cred_canvas.itemconfigure(self.cred_win, width=event.width)
+        self._cred_sync_scroll()
+
+    def _cred_scroll_into_view(self, widget):
+        try:
+            scroll_widget_into_view(self.cred_canvas, self.cred_inner, widget)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _cred_wheel(self, event):
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            self.cred_canvas.yview_scroll(-2, "units")
+        else:
+            self.cred_canvas.yview_scroll(2, "units")
+        return "break"
+
+    def _cred_drag_start(self, event):
+        self._cred_drag = (event.y_root, self.cred_canvas.canvasy(0))
+
+    def _cred_drag_move(self, event):
+        start = getattr(self, "_cred_drag", None)
+        if not start:
+            return
+        start_root, start_top = start
+        dy = event.y_root - start_root
+        inner_h = max(int(self.cred_inner.winfo_height()), 1)
+        self.cred_canvas.yview_moveto(max(0.0, float(start_top - dy) / inner_h))
+
+    def _cred_bind_pointer_scroll(self, widget, drag=False):
+        widget.bind("<Button-4>", self._cred_wheel)
+        widget.bind("<Button-5>", self._cred_wheel)
+        widget.bind("<MouseWheel>", self._cred_wheel)
+        if drag:
+            widget.bind("<ButtonPress-1>", self._cred_drag_start)
+            widget.bind("<B1-Motion>", self._cred_drag_move)
+
+    def _cred_clear_error(self, *_a):
+        err = getattr(self, "cred_err", None)
+        if err is None:
+            return
+        try:
+            if err.cget("text"):
+                err.config(text="")
+        except tk.TclError:
+            pass
+
+    def _on_cred_guest(self):
+        self._cred_clear_error()
+        self._cred_guest_toggle()
+
+    def _net_show_dialog_error(self, text):
+        """Surface a validation error inside cred_frame (covers header net_status)."""
+        shown = text or ""
+        if getattr(self, "cred_err", None) is not None:
+            try:
+                self.cred_err.config(text=shown)
+            except tk.TclError:
+                pass
+        self._net_set_status(shown, error=True)
+
+    def _show_net_error_banner(self, text):
+        self.net_err_label.config(text=text or "")
+        try:
+            if not self.net_err.winfo_ismapped():
+                self.net_err.pack(side="top", fill="x", after=self.net_top)
+        except tk.TclError:
+            try:
+                self.net_err.pack(side="top", fill="x")
+            except tk.TclError:
+                pass
+
+    def _hide_net_error_banner(self):
+        try:
+            self.net_err.pack_forget()
+        except tk.TclError:
+            pass
 
     def _cred_guest_toggle(self):
         state = "disabled" if self.cred_guest_var.get() else "normal"
@@ -1384,6 +1581,10 @@ class BackupApp:
         else:
             lab.grid_remove()
             ent.grid_remove()
+        try:
+            self._cred_sync_scroll()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _net_open_dialog(self, mode, info=None):
         """mode: "found" (share picked from scan), "host" (host only: ask share name),
@@ -1395,6 +1596,7 @@ class BackupApp:
         self._cred_guest_toggle()
         self._cred_show_row("Share", mode == "manual")
         self._cred_show_row("Share name", mode == "host")
+        self._cred_clear_error()
         if mode == "manual":
             self.cred_title.config(text="Mount any share: //ip/share or ip:/path")
         else:
@@ -1402,36 +1604,46 @@ class BackupApp:
         # Top-half overlay (not full-screen) so Squeekboard does not hide fields.
         self.cred_frame.place(x=0, y=0, relwidth=1, height=OSK_SAFE_DIALOG_H)
         self.cred_frame.lift()
+        try:
+            self.cred_canvas.yview_moveto(0)
+            self._cred_sync_scroll()
+        except Exception:  # noqa: BLE001
+            pass
         first = self.cred_share_entry if mode == "manual" else (
             self.cred_name_entry if mode == "host" else self.cred_user_entry)
         first.focus_set()
+        try:
+            self.cred_frame.after(0, lambda w=first: self._cred_scroll_into_view(w))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _net_dialog_close(self):
         self.cred_frame.place_forget()
         self._hide_osk()
 
-    def _net_dialog_ok(self):
+    def _net_dialog_ok(self, _e=None):
         mode, info = self.net_dialog["mode"], self.net_dialog["info"]
         if mode == "manual":
             info = engines.parse_manual_share(self.cred_share_var.get())
             if info is None:
-                self._net_set_status("Enter //ip/share or ip:/path")
+                self._net_show_dialog_error("Enter //ip/share or ip:/path")
                 return
             if info.get("needs_auth"):
-                self._net_set_status("Add the share: //ip/ShareName")
+                self._net_show_dialog_error("Add the share: //ip/ShareName")
                 return
         guest = bool(self.cred_guest_var.get())
         user = self.cred_user_var.get().strip()
         if info.get("type") == "smb" and not guest and not user:
-            self._net_set_status("Enter a username or tick Guest")
+            self._net_show_dialog_error("Enter a username or tick Guest")
             return
         try:
             entry = engines.make_mount_entry(
                 info, share_name=self.cred_name_var.get(), username=user,
                 password=self.cred_pass_var.get(), guest=guest)
         except (ValueError, OSError) as exc:
-            self._net_set_status(str(exc))
+            self._net_show_dialog_error(str(exc))
             return
+        self._cred_clear_error()
         self._net_dialog_close()
         self._net_start_mount(entry, is_new=True)
 
@@ -1449,8 +1661,9 @@ class BackupApp:
             self._picker_show_roots()
         self.update_info()
 
-    def _net_set_status(self, text):
-        self.net_status.config(text=text if len(text) <= 58 else text[:57] + "\u2026")
+    def _net_set_status(self, text, error=False):
+        shown = text if len(text) <= 58 else text[:57] + "\u2026"
+        self.net_status.config(text=shown, fg=(ERR_AMBER if error else TEAL_HI))
 
     def _net_refresh_list(self):
         self.net_rows = []
@@ -1533,6 +1746,7 @@ class BackupApp:
 
     def _net_start_mount(self, entry, is_new):
         self.net_busy = True
+        self._hide_net_error_banner()
         self._net_set_status("Mounting\u2026")
         threading.Thread(target=self._net_mount_work, args=(entry, is_new), daemon=True).start()
 
@@ -1554,7 +1768,15 @@ class BackupApp:
                 msg = "Mounted, but could not save: %s" % exc
         self.mount_status[engines.mount_entry_id(entry)] = bool(ok)
         self._net_refresh_list()
-        self._net_set_status(("Mounted: %s" % name) if ok else ("Failed: %s" % msg))
+        if ok:
+            self._hide_net_error_banner()
+            self._net_set_status("Mounted: %s" % name)
+        else:
+            detail = (msg or "mount failed").strip()
+            shown = detail if detail.lower().startswith("mount failed") else (
+                "Mount failed: %s" % detail)
+            self._net_set_status(shown, error=True)
+            self._show_net_error_banner(shown)
         self.restyle_tiles()
         self.draw_mount()
 
